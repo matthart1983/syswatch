@@ -17,6 +17,10 @@ ignore = [
     # finds it, and the same command for each release target finds nothing.
     # Goes when postcard moves to heapless 0.8 or later.
     { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, through postcard's heapless 0.7, only on targets without atomics; none of syswatch's release targets builds it" },
+    # Unmaintained: upstream wound it down, and the advisory reports no
+    # vulnerability and no patched version. syswatch uses it directly and
+    # through netwatch-sdk. Goes when both have moved to jiff or time.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no reported vulnerability; used directly and through netwatch-sdk, goes when both move to jiff or time" },
 ]
 
 [licenses]
@@ -24,6 +28,8 @@ ignore = [
 # binary. A new license fails CI until someone has read it.
 allow = [
     "Apache-2.0",
+    # zstd-sys 2.2 names it for zstd's legacy-format decoders.
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "MIT",

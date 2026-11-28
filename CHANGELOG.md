@@ -15,6 +15,12 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Fixed
+
+- `syswatch snapshot` takes two samples a second apart, so CPU usage and
+  disk and network rates are no longer reported as 0. It now takes about a
+  second longer. (#49)
+
 ### Release process
 
 - The release workflow's crates.io step writes its log under `$RUNNER_TEMP`.

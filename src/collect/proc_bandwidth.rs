@@ -440,6 +440,8 @@ fn parse_ss_connections(text: &str) -> Vec<ConnectionDetail> {
             pid,
             process_name,
             kernel_rtt_us: None,
+            rx_bytes: None,
+            tx_bytes: None,
         });
     }
 
@@ -578,6 +580,8 @@ fn flush_connection(
         pid,
         process_name: process_name.clone(),
         kernel_rtt_us: None,
+        rx_bytes: None,
+        tx_bytes: None,
     });
     *has_network = false;
 }
@@ -634,6 +638,8 @@ mod tests {
             pid: Some(pid),
             process_name: Some(name.into()),
             kernel_rtt_us: None,
+            rx_bytes: None,
+            tx_bytes: None,
         }
     }
 

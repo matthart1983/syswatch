@@ -20,6 +20,11 @@ brackets are issues and pull requests.
 - `syswatch snapshot` takes two samples a second apart, so CPU usage and
   disk and network rates are no longer reported as 0. It now takes about a
   second longer. (#49)
+- Linux disk read and write totals and rates count each disk once.
+  Partitions were added on top of their disk, which about doubled them, and
+  `md`, `bcache`, `drbd` and ZFS volumes were added on top of the devices
+  under them. `zram` no longer counts as disk I/O. Comes with netwatch-sdk
+  0.4.2. (#52)
 
 ### Release process
 

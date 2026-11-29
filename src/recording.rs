@@ -832,6 +832,12 @@ mod tests {
 
         let chunk = fs::read_dir(&ring).unwrap().next().unwrap().unwrap().path();
         let first = &read(&chunk).unwrap()[0];
+        // A build sandbox, such as Nix's, can expose no interface
+        // counters at all, which leaves no rate to check.
+        if first.net.is_empty() {
+            eprintln!("no network interfaces visible; skipping");
+            return;
+        }
         let rate: f64 = first.net.iter().map(|n| n.rx_rate + n.tx_rate).sum();
         assert!(rate > 0.0, "first tick's network rate was {rate}");
     }

@@ -9,9 +9,6 @@ all-features = true
 
 [advisories]
 ignore = [
-    # Unmaintained, and a proc macro, so nothing of it is in the binary.
-    # Through ratatui 0.29; ratatui 0.30 drops it.
-    { id = "RUSTSEC-2024-0436", reason = "paste, a proc macro through ratatui 0.29; removed by ratatui 0.30" },
     # Unmaintained. Through postcard 1 -> heapless 0.7, and only on targets
     # without native atomics: `cargo tree -i atomic-polyfill --target all`
     # finds it, and the same command for each release target finds nothing.

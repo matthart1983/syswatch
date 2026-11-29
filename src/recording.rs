@@ -705,11 +705,18 @@ pub fn run_ring(
     let mut current: Option<Recorder> = None;
     let mut chunk_started = Instant::now();
     let mut chunk_seq: u64 = 0;
+    let mut recorded = false;
     // Poll `stop` at a finer grain than `tick` so a request to stop is
     // noticed promptly even at a slow (e.g. 5s) sample rate, without
     // busy-waiting between samples.
     const STOP_POLL: Duration = Duration::from_millis(200);
-    let mut next_sample = Instant::now();
+    // Disk and network rates are deltas between two samples, so a fresh
+    // collector's first sample reads 0 for them, and its CPU usage covers
+    // only the moment since startup. Take one that isn't
+    // recorded, and record from a second later.
+    const WARM_UP: Duration = Duration::from_secs(1);
+    collector.sample();
+    let mut next_sample = Instant::now() + WARM_UP;
 
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
@@ -729,6 +736,12 @@ pub fn run_ring(
                 prune_chunks(ring_dir, keep)?;
             }
 
+            if chunk_seq == 1 && !recorded {
+                // The process list has its own refresh interval, which
+                // the warm-up can fall inside.
+                collector.refresh_processes_next_sample();
+                recorded = true;
+            }
             let snap = collector.sample();
             if let Some(rec) = current.as_mut() {
                 // A single failed push (e.g. a transient disk error)
@@ -782,6 +795,45 @@ mod tests {
             name: name.into(),
             ..Default::default()
         }
+    }
+
+    // Linux and macOS, where the interface counters include loopback.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn run_ring_first_tick_reports_network_rates() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring = dir.path().to_path_buf();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let recorder = {
+            let (ring, stop) = (ring.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let hour = Duration::from_secs(3600);
+                run_ring(&ring, hour, hour, Duration::from_millis(100), &stop)
+            })
+        };
+        // Send loopback traffic until the first chunk appears, then a
+        // little longer so its first tick is taken while traffic flows.
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let give_up = Instant::now() + Duration::from_secs(120);
+        let mut seen: Option<Instant> = None;
+        while seen.is_none_or(|at| at.elapsed() < Duration::from_secs(2)) {
+            assert!(Instant::now() < give_up, "no chunk appeared");
+            if seen.is_none() && fs::read_dir(&ring).unwrap().next().is_some() {
+                seen = Some(Instant::now());
+            }
+            socket.send_to(&[0; 1024], to).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(true, Ordering::Relaxed);
+        recorder.join().unwrap().unwrap();
+
+        let chunk = fs::read_dir(&ring).unwrap().next().unwrap().unwrap().path();
+        let first = &read(&chunk).unwrap()[0];
+        let rate: f64 = first.net.iter().map(|n| n.rx_rate + n.tx_rate).sum();
+        assert!(rate > 0.0, "first tick's network rate was {rate}");
     }
 
     #[test]

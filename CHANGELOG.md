@@ -28,6 +28,11 @@ brackets are issues and pull requests.
 - `--record` no longer starts with a tick whose disk and network rates are
   0. It samples once without recording, and records from a second later.
 
+### Dependencies
+
+- ratatui 0.30 and crossterm 0.29. This replaces an `lru` version with a
+  low-severity soundness advisory.
+
 ### Release process
 
 - The release workflow's crates.io step writes its log under `$RUNNER_TEMP`.

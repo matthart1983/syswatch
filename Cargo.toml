@@ -48,7 +48,7 @@ unicode-width = "0.2"
 #   [patch.crates-io]
 #   netwatch-sdk = { path = "../../netwatch-sdk" }
 # in this Cargo.toml — keep it out of commits.
-netwatch-sdk = "0.1"
+netwatch-sdk = "0.4.2"
 toml = "0.8"
 dirs = "5"
 # Compact binary serialization for session recordings (.swr files).

@@ -15,6 +15,8 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+## [0.14.6] - 2026-11-29
+
 ### Fixed
 
 - `syswatch snapshot` takes two samples a second apart, so CPU usage and

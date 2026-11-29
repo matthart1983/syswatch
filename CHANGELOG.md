@@ -25,6 +25,8 @@ brackets are issues and pull requests.
   `md`, `bcache`, `drbd` and ZFS volumes were added on top of the devices
   under them. `zram` no longer counts as disk I/O. Comes with netwatch-sdk
   0.4.2. (#52)
+- `--record` no longer starts with a tick whose disk and network rates are
+  0. It samples once without recording, and records from a second later.
 
 ### Release process
 

@@ -10,6 +10,15 @@
 //! Linux: scan `/sys/class/drm/card*/device/` for vendor/device PCI IDs and
 //! read `gpu_busy_percent` per tick when the driver exposes it (AMDGPU,
 //! recent i915). NVIDIA needs nvml-wrapper — feature-gated, future work.
+//!
+//! Apple Silicon on Linux has no `gpu_busy_percent` and no hwmon. Omarchy's
+//! linux-aurora kernel exports `agx_stats` from the `drm/asahi` driver — an
+//! interface upstream Asahi does not carry yet: a `key value` dump with a
+//! cumulative utilisation counter (`busy_ns`), average power (`power_mw`),
+//! and — on newer firmwares — qualified `util_*_percent` keys. It also
+//! exports `gpu_memory`, the driver's GPU memory ledger. Utilisation is
+//! derived from successive `busy_ns` samples there; no privileged sampler
+//! is involved.
 
 use crate::collect::model::GpuTick;
 
@@ -108,6 +117,24 @@ const HINT_LINUX_NVIDIA_NO_NVML: &str =
 #[cfg(target_os = "linux")]
 const HINT_LINUX_INTEL: &str =
     "i915/xe live util needs `gpu_busy_percent` (recent kernels); per-rail power not exposed";
+#[cfg(target_os = "linux")]
+const HINT_LINUX_APPLE_NO_AGX: &str =
+    "Apple GPU telemetry needs `agx_stats` (linux-aurora; upstream Asahi does not export it); no util is invented without it";
+#[cfg(target_os = "linux")]
+const HINT_LINUX_APPLE_NO_BUSY: &str =
+    "`agx_stats` exposes no `busy_ns` on this firmware — utilisation unavailable";
+
+/// Previous `busy_ns` sample plus the smoothed utilisation for one Apple
+/// GPU. `busy_ns` is cumulative, so a rate needs two reads; the smoothed
+/// value keeps a 1 Hz firmware counter from looking like an on/off square
+/// wave at faster refresh rates.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // fields are only read by the Linux refresh path
+struct AgxState {
+    last_busy_ns: u64,
+    last_at: std::time::Instant,
+    smoothed_pct: Option<f32>,
+}
 
 pub struct GpuDiscovery {
     /// Cached at startup (subprocess on macOS is too slow to poll).
@@ -120,6 +147,10 @@ pub struct GpuDiscovery {
     /// hybrid/multi-GPU hosts where the discrete GPU isn't `card0` (issue #15).
     #[allow(dead_code)]
     card_indices: Vec<Option<u32>>,
+    /// Parallel to `devices`: `busy_ns` baseline + smoothed utilisation for
+    /// Apple GPUs. Empty/unused on platforms with no `agx_stats`.
+    #[allow(dead_code)]
+    agx_state: Vec<Option<AgxState>>,
 }
 
 impl GpuDiscovery {
@@ -128,9 +159,11 @@ impl GpuDiscovery {
         let (devices, card_indices) = discover_linux();
         #[cfg(not(target_os = "linux"))]
         let (devices, card_indices) = (discover(), Vec::new());
+        let agx_state = vec![None; devices.len()];
         Self {
             devices,
             card_indices,
+            agx_state,
         }
     }
 
@@ -186,7 +219,14 @@ impl GpuDiscovery {
         // positional index reads the wrong (or a nonexistent) card and live
         // telemetry comes back blank (issue #15).
         #[cfg(target_os = "linux")]
-        for (dev, card_index) in out.iter_mut().zip(self.card_indices.iter()) {
+        let now = std::time::Instant::now();
+
+        #[cfg(target_os = "linux")]
+        for ((dev, card_index), agx) in out
+            .iter_mut()
+            .zip(self.card_indices.iter())
+            .zip(self.agx_state.iter_mut())
+        {
             let Some(card_idx) = card_index.map(|n| n as usize) else {
                 continue; // no stable sysfs card (e.g. nvml NVIDIA) — skip
             };
@@ -195,8 +235,12 @@ impl GpuDiscovery {
                 dev.util_pct = Some(util);
                 dev.live_data_hint = None;
             }
+            if dev.vendor == "Apple" {
+                refresh_apple(dev, card_idx, agx, now);
+                continue;
+            }
             if dev.vendor == "AMD" {
-                let device_path = amd_device_path(card_idx);
+                let device_path = drm_device_path(card_idx);
                 if let Some(used) = read_amdgpu_vram_bytes(&device_path.join("mem_info_vram_used"))
                 {
                     dev.vram_used_bytes = Some(used);
@@ -449,22 +493,50 @@ fn discover_linux() -> (Vec<GpuTick>, Vec<Option<u32>>) {
             .ok()
             .map(|s| s.trim().to_string());
 
-        let vendor = match vendor_id.as_deref() {
-            Some("0x10de") => "NVIDIA",
-            Some("0x1002") => "AMD",
-            Some("0x8086") => "Intel",
-            _ => "Unknown",
+        // Apple GPUs are platform devices, not PCI ones: they usually have
+        // no `vendor`/`device` attributes at all. Detect them through the
+        // device-tree compatible string or the driver's own telemetry files
+        // before falling back to the PCI-ID match.
+        let apple_name = apple_gpu_name(&device_path);
+        let is_apple = vendor_id.as_deref() == Some("0x106b")
+            || apple_name.is_some()
+            || device_path.join("agx_stats").is_file()
+            || device_path.join("gpu_memory").is_file();
+
+        // Other platform DRM devices (Apple's `apple-drm` display-subsystem,
+        // for example) expose neither PCI IDs nor AGX telemetry. They are
+        // not GPUs, and showing them as "Unknown Unknown" is worse than
+        // hiding them.
+        if !is_apple && vendor_id.is_none() && device_id.is_none() {
+            continue;
         }
-        .to_string();
-        let name = format!(
-            "{} {}",
-            vendor,
-            device_id.unwrap_or_else(|| "Unknown".into())
-        );
+
+        let (vendor, name) = if is_apple {
+            (
+                "Apple".to_string(),
+                apple_name.unwrap_or_else(|| "Apple AGX GPU".into()),
+            )
+        } else {
+            let vendor = match vendor_id.as_deref() {
+                Some("0x10de") => "NVIDIA",
+                Some("0x1002") => "AMD",
+                Some("0x8086") => "Intel",
+                _ => "Unknown",
+            }
+            .to_string();
+            let name = format!(
+                "{} {}",
+                vendor,
+                device_id.unwrap_or_else(|| "Unknown".into())
+            );
+            (vendor, name)
+        };
 
         // Per-vendor sysfs probes. AMD: amdgpu exposes mem_info_vram_total
         // even before any client allocates. NVIDIA: PCI ID only without nvml.
         // Intel: name from device ID; util via gpu_busy_percent in refresh.
+        // Apple: no total (unified memory; the UI falls back to system RAM),
+        // util/power/memory filled from agx_stats + gpu_memory in refresh().
         let vram_total_bytes = if vendor == "AMD" {
             read_amdgpu_vram_bytes(&device_path.join("mem_info_vram_total"))
         } else {
@@ -474,13 +546,19 @@ fn discover_linux() -> (Vec<GpuTick>, Vec<Option<u32>>) {
             "AMD" => None, // refresh() will fill util/vram_used/temp/power
             "NVIDIA" => Some(HINT_LINUX_NVIDIA_NO_NVML.into()),
             "Intel" => Some(HINT_LINUX_INTEL.into()),
+            "Apple" => Some(HINT_LINUX_APPLE_NO_AGX.into()),
             _ => Some(HINT_LINUX_NO_AMDGPU.into()),
+        };
+        let driver = if vendor == "Apple" {
+            linux_driver_name(&device_path)
+        } else {
+            None
         };
 
         out.push(GpuTick {
             name,
             vendor,
-            driver: None,
+            driver,
             vram_total_bytes,
             vram_used_bytes: None,
             util_pct: None,
@@ -534,6 +612,236 @@ fn read_linux_busy_percent(card_idx: usize) -> Option<f32> {
     s.trim().parse::<f32>().ok()
 }
 
+// ── Apple AGX sysfs helpers (linux-aurora) ──────────────────────────────
+//
+// `agx_stats` and `gpu_memory` are a `key value` dump documented in
+// linux-aurora's `Documentation/ABI/testing/sysfs-driver-asahi-*`. A metric line
+// can carry `stale`, `unavailable` or `unsupported` instead of a number;
+// parsing those as absent keeps the UI on "—" rather than inventing a
+// reading. Per-chip coverage varies, so every field is optional.
+
+/// Parsed `agx_stats` fields this UI consumes. `util_*` are only printed by
+/// newer firmwares with a qualified snapshot; `busy_ns` + `power_mw` are
+/// the legacy keys.
+///
+/// `temperature_raw`/`temperature_scale` are deliberately not parsed: the
+/// ABI documents neither the unit nor how `scale` applies, and the common
+/// `/ scale / 64` conversion is inferred from values, not a driver
+/// guarantee. The tab shows "—" rather than a possibly wrong °C.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AgxStats {
+    busy_ns: Option<u64>,
+    power_mw: Option<u32>,
+    util_device_pct: Option<f32>,
+    util_renderer_pct: Option<f32>,
+    util_tiler_pct: Option<f32>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_agx_stats(text: &str) -> AgxStats {
+    let mut stats = AgxStats::default();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        match key {
+            "busy_ns" => stats.busy_ns = value.parse().ok(),
+            "power_mw" => stats.power_mw = value.parse().ok(),
+            "util_device_percent" => stats.util_device_pct = value.parse().ok(),
+            "util_renderer_percent" => stats.util_renderer_pct = value.parse().ok(),
+            "util_tiler_percent" => stats.util_tiler_pct = value.parse().ok(),
+            _ => {}
+        }
+    }
+    stats
+}
+
+/// GPU memory ledger from `gpu_memory`, in bytes. The UI has one "used"
+/// figure, so the two resident pools are summed; the limits are per-client
+/// admission caps, not a VRAM size, and unified memory falls back to system
+/// RAM for the denominator.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AppleGpuMemory {
+    user_resident: Option<u64>,
+    kernel_resident: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl AppleGpuMemory {
+    fn used_bytes(&self) -> Option<u64> {
+        match (self.user_resident, self.kernel_resident) {
+            (None, None) => None,
+            (user, kernel) => Some(user.unwrap_or(0).saturating_add(kernel.unwrap_or(0))),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_apple_gpu_memory(text: &str) -> AppleGpuMemory {
+    let mut memory = AppleGpuMemory::default();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        match key {
+            "user_resident" => memory.user_resident = value.parse().ok(),
+            "kernel_resident" => memory.kernel_resident = value.parse().ok(),
+            _ => {}
+        }
+    }
+    memory
+}
+
+/// Utilisation rate from two cumulative `busy_ns` samples. `busy_ns` is
+/// already utilisation-weighted, so the fraction of wall time it covered is
+/// the percentage. A backwards counter means a driver rebind; a zero window
+/// would divide by zero. Both return None.
+#[cfg(any(target_os = "linux", test))]
+fn agx_util_from_counter(
+    previous_ns: u64,
+    current_ns: u64,
+    elapsed: std::time::Duration,
+) -> Option<f32> {
+    let elapsed_ns = elapsed.as_nanos();
+    if current_ns < previous_ns || elapsed_ns == 0 {
+        return None;
+    }
+    let delta_ns = (current_ns - previous_ns) as u128;
+    Some(((delta_ns as f64 * 100.0) / elapsed_ns as f64).clamp(0.0, 100.0) as f32)
+}
+
+/// Time-based EMA (tau = 2 s): the firmware publishes `busy_ns` about once
+/// a second, so a raw rate would alternate between zero and a spike at
+/// faster refresh rates.
+#[cfg(any(target_os = "linux", test))]
+fn smooth_agx_util(previous: Option<f32>, instant: f32, elapsed: std::time::Duration) -> f32 {
+    const TAU_SECS: f64 = 2.0;
+    match previous {
+        None => instant,
+        Some(prev) => {
+            let alpha = 1.0 - (-elapsed.as_secs_f64() / TAU_SECS).exp();
+            (prev as f64 + alpha * (instant as f64 - prev as f64)) as f32
+        }
+    }
+}
+
+/// Apple GPU model from the device-tree compatible string, e.g.
+/// `"apple,agx-t8103"` → `"Apple AGX T8103"`. Returns None when the node
+/// isn't an AGX GPU, so the caller can fall back to PCI-ID matching.
+#[cfg(any(target_os = "linux", test))]
+fn apple_gpu_name(device_path: &std::path::Path) -> Option<String> {
+    let compatible = std::fs::read(device_path.join("of_node/compatible")).ok()?;
+    parse_apple_compatible(&compatible)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_apple_compatible(compatible: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(compatible).ok()?;
+    let first = text.split('\0').find(|s| !s.is_empty())?;
+    let soc = first.strip_prefix("apple,agx-").or_else(|| {
+        first
+            .strip_prefix("apple,")
+            .and_then(|s| s.strip_suffix("-gpu"))
+    })?;
+    Some(format!("Apple AGX {}", soc.to_ascii_uppercase()))
+}
+
+/// Basename of the driver symlink for a DRM device (`asahi`, `amdgpu`, …).
+#[cfg(any(target_os = "linux", test))]
+fn linux_driver_name(device_path: &std::path::Path) -> Option<String> {
+    std::fs::read_link(device_path.join("driver"))
+        .ok()?
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_apple(
+    dev: &mut GpuTick,
+    card_idx: usize,
+    state: &mut Option<AgxState>,
+    now: std::time::Instant,
+) {
+    let device_path = drm_device_path(card_idx);
+    let Some(stats) = std::fs::read_to_string(device_path.join("agx_stats"))
+        .ok()
+        .map(|text| parse_agx_stats(&text))
+    else {
+        // Kernels without the linux-aurora export (including upstream
+        // Asahi), or `asahi.stats_export=0`: keep the device visible but
+        // say why there is no live figure.
+        dev.live_data_hint = Some(HINT_LINUX_APPLE_NO_AGX.into());
+        return;
+    };
+
+    if let Some(power_mw) = stats.power_mw {
+        dev.power_w = Some(power_mw as f32 / 1000.0);
+    }
+    if let Ok(text) = std::fs::read_to_string(device_path.join("gpu_memory")) {
+        if let Some(used) = parse_apple_gpu_memory(&text).used_bytes() {
+            dev.vram_used_bytes = Some(used);
+        }
+    }
+
+    // Qualified firmwares expose the percentages directly, including the
+    // renderer/tiler split the GPU tab already knows how to draw.
+    if let Some(device_pct) = stats.util_device_pct {
+        dev.util_pct = Some(device_pct.clamp(0.0, 100.0));
+        dev.renderer_util_pct = stats.util_renderer_pct.map(|v| v.clamp(0.0, 100.0));
+        dev.tiler_util_pct = stats.util_tiler_pct.map(|v| v.clamp(0.0, 100.0));
+        dev.live_data_hint = None;
+        return;
+    }
+
+    let Some(busy_ns) = stats.busy_ns else {
+        dev.live_data_hint = Some(HINT_LINUX_APPLE_NO_BUSY.into());
+        return;
+    };
+
+    let current = match state {
+        Some(current) => current,
+        None => {
+            *state = Some(AgxState {
+                last_busy_ns: busy_ns,
+                last_at: now,
+                smoothed_pct: None,
+            });
+            return;
+        }
+    };
+
+    // Counter reset (driver rebind, firmware restart): rebase without
+    // inventing a rate. `busy_ns` is monotonic otherwise.
+    if busy_ns < current.last_busy_ns {
+        current.last_busy_ns = busy_ns;
+        current.last_at = now;
+        return;
+    }
+
+    let elapsed = now.saturating_duration_since(current.last_at);
+    // Legacy counters publish about once a second. A shorter window would
+    // divide a one-second delta by almost nothing and pin the reading at
+    // 100%; keep the old baseline so the next full window covers it all.
+    if elapsed < std::time::Duration::from_millis(900) {
+        return;
+    }
+
+    let Some(instant) = agx_util_from_counter(current.last_busy_ns, busy_ns, elapsed) else {
+        return;
+    };
+    let smoothed = smooth_agx_util(current.smoothed_pct, instant, elapsed);
+    current.smoothed_pct = Some(smoothed);
+    current.last_busy_ns = busy_ns;
+    current.last_at = now;
+
+    dev.util_pct = Some(smoothed);
+    dev.live_data_hint = None;
+}
+
 /// Parse the DRM card number out of a `/sys/class/drm` entry name.
 /// `"card0" -> 0`, `"card12" -> 12`. Connector nodes (`"card0-HDMI-A-1"`)
 /// and render nodes (`"renderD128"`) return `None`.
@@ -546,7 +854,7 @@ fn parse_card_index(name: &str) -> Option<u32> {
 /// card-number → path mapping is exercised by tests (issue #15: this must
 /// follow the device's real card, not its position in the discovery list).
 #[cfg(any(target_os = "linux", test))]
-fn amd_device_path(card_idx: usize) -> std::path::PathBuf {
+fn drm_device_path(card_idx: usize) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/sys/class/drm/card{}/device", card_idx))
 }
 
@@ -775,7 +1083,7 @@ mod tests {
 
     // ── DRM card-number mapping (issue #15) ── host-agnostic ──────────────
 
-    use super::{amd_device_path, parse_card_index};
+    use super::{drm_device_path, parse_card_index};
 
     #[test]
     fn parses_card_number_from_drm_entry() {
@@ -799,11 +1107,11 @@ mod tests {
         // The discrete GPU on a hybrid host is card1, not the position-0
         // card0 — the live-metrics path must address card1 (issue #15).
         assert_eq!(
-            amd_device_path(1),
+            drm_device_path(1),
             std::path::PathBuf::from("/sys/class/drm/card1/device")
         );
         assert_eq!(
-            amd_device_path(0),
+            drm_device_path(0),
             std::path::PathBuf::from("/sys/class/drm/card0/device")
         );
     }
@@ -888,5 +1196,149 @@ mod tests {
         let path = dir.path().join("power1_average");
         fs::write(&path, "0\n").unwrap();
         assert_eq!(read_hwmon_power_w(&path), Some(0.0));
+    }
+
+    // ── Apple AGX (linux-aurora) ──────────────────────────────────────
+
+    use super::{
+        agx_util_from_counter, apple_gpu_name, parse_agx_stats, parse_apple_compatible,
+        parse_apple_gpu_memory, smooth_agx_util, AppleGpuMemory,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn parses_legacy_agx_stats() {
+        // Captured shape from a linux-aurora kernel on Apple Silicon.
+        let sample = "\
+busy_ns 1049660736865
+jobs 1083618
+pstate 1
+power_mw 87
+util1 27
+util2 27
+util3 23
+util4 36
+temperature_raw 2591
+temperature_scale 1
+";
+        let stats = parse_agx_stats(sample);
+        assert_eq!(stats.busy_ns, Some(1_049_660_736_865));
+        assert_eq!(stats.power_mw, Some(87));
+        // Legacy util1..util4 are raw and chip-specific; only busy_ns drives
+        // the derived percentage on this firmware.
+        assert_eq!(stats.util_device_pct, None);
+    }
+
+    #[test]
+    fn parses_qualified_agx_stats() {
+        let sample = "\
+utilisation_status valid
+util_tiler_percent 23
+util_renderer_percent 27
+util_device_percent 36
+pstate_status valid
+pstate 6
+busy_ns 11254437730
+power_mw unsupported
+temperature_raw unsupported
+";
+        let stats = parse_agx_stats(sample);
+        assert_eq!(stats.util_device_pct, Some(36.0));
+        assert_eq!(stats.util_renderer_pct, Some(27.0));
+        assert_eq!(stats.util_tiler_pct, Some(23.0));
+        assert_eq!(stats.busy_ns, Some(11_254_437_730));
+        // Status words are not numbers and must not become zero readings.
+        assert_eq!(stats.power_mw, None);
+    }
+
+    #[test]
+    fn stale_agx_utilisation_is_absent() {
+        let sample = "\
+utilisation_status stale
+util_device_percent unsupported
+busy_ns stale
+";
+        let stats = parse_agx_stats(sample);
+        assert_eq!(stats.util_device_pct, None);
+        assert_eq!(stats.busy_ns, None);
+    }
+
+    #[test]
+    fn sums_apple_resident_memory() {
+        let sample = "\
+user_committed 1000
+user_resident 400
+kernel_resident 600
+limit 0
+client_limit 0
+refused 0
+user_kept 0
+";
+        assert_eq!(parse_apple_gpu_memory(sample).used_bytes(), Some(1000));
+        assert_eq!(
+            parse_apple_gpu_memory(sample),
+            AppleGpuMemory {
+                user_resident: Some(400),
+                kernel_resident: Some(600),
+            }
+        );
+    }
+
+    #[test]
+    fn apple_memory_missing_pool_still_sums_the_other() {
+        assert_eq!(
+            parse_apple_gpu_memory("user_resident 512\n").used_bytes(),
+            Some(512)
+        );
+        assert_eq!(parse_apple_gpu_memory("").used_bytes(), None);
+    }
+
+    #[test]
+    fn derives_agx_utilisation_from_busy_counter() {
+        // 500 ms of weighted busy time over a 1 s window.
+        assert_eq!(
+            agx_util_from_counter(0, 500_000_000, Duration::from_secs(1)),
+            Some(50.0)
+        );
+        // A counter glitch cannot push the bar past 100 %.
+        assert_eq!(
+            agx_util_from_counter(0, 2_000_000_000, Duration::from_secs(1)),
+            Some(100.0)
+        );
+        // Backwards counter = driver rebind; zero window = divide by zero.
+        assert_eq!(agx_util_from_counter(10, 5, Duration::from_secs(1)), None);
+        assert_eq!(agx_util_from_counter(0, 0, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn agx_ema_starts_at_first_sample_and_decays() {
+        assert_eq!(smooth_agx_util(None, 40.0, Duration::from_secs(1)), 40.0);
+        // alpha = 1 - e^(-2/2) at tau = 2 s: about 63 % of the way to zero.
+        let after_idle = smooth_agx_util(Some(100.0), 0.0, Duration::from_secs(2));
+        assert!((after_idle - 36.8).abs() < 0.1);
+    }
+
+    #[test]
+    fn names_apple_gpu_from_compatible() {
+        assert_eq!(
+            parse_apple_compatible(b"apple,agx-t8103\0apple,agx-g13g\0"),
+            Some("Apple AGX T8103".into())
+        );
+        assert_eq!(
+            parse_apple_compatible(b"apple,t6020-gpu\0"),
+            Some("Apple AGX T6020".into())
+        );
+        assert_eq!(parse_apple_compatible(b"brcm,bcm2711\0"), None);
+        assert_eq!(parse_apple_compatible(b""), None);
+    }
+
+    #[test]
+    fn reads_apple_name_from_fixture_device_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let of_node = dir.path().join("of_node");
+        std::fs::create_dir_all(&of_node).unwrap();
+        std::fs::write(of_node.join("compatible"), b"apple,agx-t6020\0").unwrap();
+        assert_eq!(apple_gpu_name(dir.path()), Some("Apple AGX T6020".into()));
+        assert_eq!(apple_gpu_name(&dir.path().join("missing")), None);
     }
 }

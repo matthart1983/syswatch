@@ -308,12 +308,16 @@ fn draw_status(f: &mut Frame, area: Rect, pwr: &PowerTick) {
                     p::status_good()
                 },
                 format!("{:.1} W", w),
-                "system draw at the battery".into(),
+                "whole-system power".into(),
             ),
             None => (
                 p::text_muted(),
                 "—".into(),
-                "needs sudo powermetrics on macOS".into(),
+                if cfg!(target_os = "macos") {
+                    "needs sudo powermetrics on macOS".into()
+                } else {
+                    "no battery or hwmon power sensor".into()
+                },
             ),
         };
     f.render_widget(
@@ -643,6 +647,51 @@ mod tests {
         assert!(text.contains("73%"), "missing percentage:\n{text}");
         assert!(text.contains("charging"), "missing state:\n{text}");
         assert!(text.contains("1.5 A"), "missing amperage suffix:\n{text}");
+    }
+
+    #[test]
+    fn draw_status_labels_draw_as_whole_system_power() {
+        let pwr = PowerTick {
+            source: PowerSource::Battery,
+            system_power_w: Some(15.5),
+            ..PowerTick::default()
+        };
+        let backend = TestBackend::new(80, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_status(f, f.area(), &pwr);
+            })
+            .unwrap();
+
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(text.contains("15.5 W"), "missing draw:\n{text}");
+        assert!(
+            text.contains("whole-system power"),
+            "missing draw source:\n{text}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn draw_status_no_sensor_does_not_mention_powermetrics() {
+        let pwr = PowerTick::default();
+        // 3 columns: give the detail text room to avoid a layout-driven
+        // truncation that would hide the hint being asserted.
+        let backend = TestBackend::new(140, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_status(f, f.area(), &pwr);
+            })
+            .unwrap();
+
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            text.contains("no battery or hwmon power sensor"),
+            "missing Linux hint:\n{text}"
+        );
+        assert!(!text.contains("powermetrics"), "macOS hint leaked:\n{text}");
     }
 
     #[test]

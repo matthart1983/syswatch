@@ -15,6 +15,12 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux power draw comes from hwmon's "Total System Power" reading when a
+  chip exposes it (Apple SMC), falling back to the battery estimate. A Linux
+  host with neither no longer shows the macOS `powermetrics` hint.
+
 ## [0.14.6] - 2026-11-29
 
 ### Fixed

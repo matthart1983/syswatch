@@ -15,6 +15,13 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Linux Power tab lists fans that report 0 RPM instead of saying no fans
+  were found. Apple Silicon's `macsmc_hwmon` keeps both channels visible
+  while the fans are stopped at idle, and a `fan*_target` of 0 no longer
+  renders as a 0 RPM target.
+
 ## [0.14.6] - 2026-11-29
 
 ### Fixed

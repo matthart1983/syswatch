@@ -440,6 +440,16 @@ fn draw_thermal(
             .fans
             .iter()
             .map(|fan| {
+                // A stopped fan is still a fan: Apple Silicon reports 0 RPM
+                // at idle instead of hiding the channel. Mute the number and
+                // say "stopped" so 0 doesn't read as a broken sensor.
+                let stopped = fan.rpm == 0;
+                let rpm_color = if stopped { p::text_muted() } else { p::brand() };
+                let suffix = match fan.target_rpm {
+                    Some(t) => format!("  → {} target", t),
+                    None if stopped => "  stopped".to_string(),
+                    None => String::new(),
+                };
                 Line::from(vec![
                     Span::styled(
                         format!("{:<10.10} ", fan.name),
@@ -447,15 +457,9 @@ fn draw_thermal(
                     ),
                     Span::styled(
                         format!("{:>5} RPM", fan.rpm),
-                        Style::default().fg(p::brand()),
+                        Style::default().fg(rpm_color),
                     ),
-                    Span::styled(
-                        match fan.target_rpm {
-                            Some(t) => format!("  → {} target", t),
-                            None => String::new(),
-                        },
-                        Style::default().fg(p::text_muted()),
-                    ),
+                    Span::styled(suffix, Style::default().fg(p::text_muted())),
                 ])
             })
             .collect();
@@ -583,6 +587,7 @@ mod tests {
     // any tab's private draw_* fn that takes a tick + style can be
     // tested this way without constructing a full App.
 
+    use crate::collect::FanTick;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -643,6 +648,51 @@ mod tests {
         assert!(text.contains("73%"), "missing percentage:\n{text}");
         assert!(text.contains("charging"), "missing state:\n{text}");
         assert!(text.contains("1.5 A"), "missing amperage suffix:\n{text}");
+    }
+
+    #[test]
+    fn draw_thermal_renders_stopped_fans() {
+        // macsmc_hwmon keeps reporting both fan channels at 0 RPM when they
+        // are stopped. The panel must list them instead of "no fan data".
+        let pwr = PowerTick {
+            fans: vec![
+                FanTick {
+                    name: "Fan 1".into(),
+                    rpm: 0,
+                    target_rpm: None,
+                },
+                FanTick {
+                    name: "Fan 2".into(),
+                    rpm: 0,
+                    target_rpm: None,
+                },
+            ],
+            ..PowerTick::default()
+        };
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_thermal(
+                    f,
+                    f.area(),
+                    &pwr,
+                    GraphStyle::Bars,
+                    crate::ui::graph::GraphOpts::default(),
+                );
+            })
+            .unwrap();
+
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(text.contains("FANS  2"), "missing fan count:\n{text}");
+        assert!(text.contains("Fan 1"), "missing first fan:\n{text}");
+        assert!(text.contains("Fan 2"), "missing second fan:\n{text}");
+        assert!(text.contains("0 RPM"), "missing stopped rpm:\n{text}");
+        assert!(text.contains("stopped"), "missing stopped label:\n{text}");
+        assert!(
+            !text.contains("no fan data"),
+            "still shows empty state:\n{text}"
+        );
     }
 
     #[test]

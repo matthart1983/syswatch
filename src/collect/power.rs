@@ -169,32 +169,7 @@ fn sample_inner() -> PowerTick {
     }
 
     // Fans via hwmon (Linux exposes them per-chip, names vary).
-    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten() {
-            let chip = entry.path();
-            for i in 1..=8 {
-                let input = chip.join(format!("fan{}_input", i));
-                if !Path::new(&input).exists() {
-                    break;
-                }
-                let rpm = read_trim(&input)
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0);
-                if rpm == 0 {
-                    continue;
-                }
-                let label = read_trim(&chip.join(format!("fan{}_label", i)))
-                    .unwrap_or_else(|| format!("fan{}", i));
-                let target = read_trim(&chip.join(format!("fan{}_target", i)))
-                    .and_then(|s| s.parse::<u32>().ok());
-                tick.fans.push(FanTick {
-                    name: label,
-                    rpm,
-                    target_rpm: target,
-                });
-            }
-        }
-    }
+    tick.fans = collect_hwmon_fans(Path::new("/sys/class/hwmon"));
 
     // Linux exposes throttling indirectly (cpufreq, throttle_count). Skipping
     // until we add a cpufreq collector — leave None so the UI shows "—".
@@ -486,6 +461,68 @@ fn collect_hwmon_temps(hwmon_root: &std::path::Path) -> Vec<ThermalZone> {
     zones
 }
 
+/// Fans from every hwmon chip. Like temperatures, indices are discovered by
+/// scanning rather than assuming `1..=N`, and the rows are sorted so the
+/// panel doesn't reshuffle between ticks.
+///
+/// A 0 RPM reading is kept when the driver labels the channel: on Apple
+/// Silicon (`macsmc_hwmon`) the fans stop entirely at idle, and dropping them
+/// made the Power tab claim the machine had no fans at all. An unlabelled
+/// 0 RPM channel is skipped, because desktop Super I/O chips (nct6775, it87)
+/// expose every enabled header and read 0 for the empty ones. A 0 `target`
+/// is dropped, because it means "no target set", not "target the fans at
+/// 0 RPM".
+#[cfg(any(target_os = "linux", test))]
+fn collect_hwmon_fans(hwmon_root: &std::path::Path) -> Vec<FanTick> {
+    let mut fans = Vec::new();
+    let Ok(entries) = std::fs::read_dir(hwmon_root) else {
+        return fans;
+    };
+    let mut chips: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    chips.sort();
+
+    for chip in chips {
+        let Ok(files) = std::fs::read_dir(&chip) else {
+            continue;
+        };
+        let mut indices: Vec<u32> = files
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("fan")?
+                    .strip_suffix("_input")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect();
+        indices.sort_unstable();
+
+        for i in indices {
+            let Some(rpm) = read_trim(&chip.join(format!("fan{}_input", i)))
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let label =
+                read_trim(&chip.join(format!("fan{}_label", i))).filter(|label| !label.is_empty());
+            if rpm == 0 && label.is_none() {
+                continue;
+            }
+            let name = label.unwrap_or_else(|| format!("fan{}", i));
+            let target_rpm = read_trim(&chip.join(format!("fan{}_target", i)))
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&rpm| rpm > 0);
+            fans.push(FanTick {
+                name,
+                rpm,
+                target_rpm,
+            });
+        }
+    }
+    fans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +621,116 @@ mod tests {
         assert!(zones.iter().any(|z| z.name == "coretemp Core 33"));
         // Sorted by index → Package (temp1) first.
         assert_eq!(zones[0].name, "coretemp Package id 0");
+    }
+
+    // ── hwmon fan collection ─────────────────────────────────────────────
+
+    /// Build a fake hwmon chip dir: `<root>/<dir>/name` + fan inputs,
+    /// optional labels and targets.
+    fn mk_fan_chip(
+        root: &std::path::Path,
+        dir: &str,
+        name: &str,
+        fans: &[(u32, Option<&str>, &str, Option<&str>)],
+    ) {
+        let chip = root.join(dir);
+        std::fs::create_dir_all(&chip).unwrap();
+        write(&chip.join("name"), name);
+        for (i, label, input, target) in fans {
+            if let Some(l) = label {
+                write(&chip.join(format!("fan{}_label", i)), l);
+            }
+            write(&chip.join(format!("fan{}_input", i)), input);
+            if let Some(t) = target {
+                write(&chip.join(format!("fan{}_target", i)), t);
+            }
+        }
+    }
+
+    #[test]
+    fn hwmon_keeps_stopped_fans() {
+        // Apple Silicon's macsmc_hwmon reports 0 RPM while the fans are
+        // stopped at idle. The channel is still real; dropping it made the
+        // Power tab claim there were no fans.
+        let dir = tempfile::tempdir().unwrap();
+        mk_fan_chip(
+            dir.path(),
+            "hwmon2",
+            "macsmc_hwmon",
+            &[
+                (1, Some("Fan 1"), "0", Some("0")),
+                (2, Some("Fan 2"), "0", Some("0")),
+            ],
+        );
+        let fans = collect_hwmon_fans(dir.path());
+        assert_eq!(fans.len(), 2);
+        assert_eq!(fans[0].name, "Fan 1");
+        assert_eq!(fans[0].rpm, 0);
+        // target=0 means "no target", not "spin at 0 RPM".
+        assert_eq!(fans[0].target_rpm, None);
+        assert_eq!(fans[1].name, "Fan 2");
+    }
+
+    #[test]
+    fn hwmon_skips_unlabelled_stopped_fans() {
+        // Super I/O chips expose every enabled header and read 0 RPM for the
+        // empty ones. Without a label there is no sign a fan is attached.
+        let dir = tempfile::tempdir().unwrap();
+        mk_fan_chip(
+            dir.path(),
+            "hwmon0",
+            "nct6797",
+            &[
+                (1, None, "1100", None),
+                (2, None, "0", None),
+                (3, None, "0", None),
+            ],
+        );
+        let fans = collect_hwmon_fans(dir.path());
+        assert_eq!(fans.len(), 1);
+        assert_eq!(fans[0].name, "fan1");
+        assert_eq!(fans[0].rpm, 1100);
+    }
+
+    #[test]
+    fn hwmon_reads_running_fan_target() {
+        let dir = tempfile::tempdir().unwrap();
+        mk_fan_chip(
+            dir.path(),
+            "hwmon0",
+            "nct6797",
+            &[(1, None, "3200", Some("3000"))],
+        );
+        let fans = collect_hwmon_fans(dir.path());
+        assert_eq!(fans.len(), 1);
+        assert_eq!(fans[0].name, "fan1");
+        assert_eq!(fans[0].rpm, 3200);
+        assert_eq!(fans[0].target_rpm, Some(3000));
+    }
+
+    #[test]
+    fn hwmon_fans_read_sparse_indices_and_skip_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        mk_fan_chip(
+            dir.path(),
+            "hwmon0",
+            "nct6797",
+            &[
+                (1, Some("CPU"), "1200", None),
+                (4, Some("broken"), "not-a-number", None),
+                (5, Some("Rear"), "900", None),
+            ],
+        );
+        let fans = collect_hwmon_fans(dir.path());
+        assert_eq!(fans.len(), 2);
+        assert_eq!(fans[0].name, "CPU");
+        assert_eq!(fans[1].name, "Rear");
+    }
+
+    #[test]
+    fn hwmon_fans_missing_root_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(collect_hwmon_fans(&dir.path().join("does-not-exist")).is_empty());
     }
 
     #[cfg(target_os = "macos")]

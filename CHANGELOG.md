@@ -17,6 +17,12 @@ brackets are issues and pull requests.
 
 ### Fixed
 
+- Linux battery time remaining is read from `time_to_empty_now` /
+  `time_to_full_now` (with `_avg` and energy ÷ power fallbacks) instead of
+  staying on "calculating…" forever. When no trustworthy estimate exists,
+  the line shows `—`.
+- Battery power draw shows the magnitude of `power_now`, so discharging
+  MacBooks no longer display a negative wattage.
 - Linux power draw comes from hwmon's "Total System Power" reading when a
   chip exposes it (Apple SMC), falling back to the battery estimate. Only
   the hwmon reading is labelled whole-system power. A Linux host with

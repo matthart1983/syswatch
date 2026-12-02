@@ -177,7 +177,15 @@ fn draw_battery(f: &mut Frame, area: Rect, pwr: &PowerTick, style: GraphStyle) {
         };
         lines.push(kv(label, format!("{}:{:02}", h, m), p::text_primary()));
     } else {
-        lines.push(kv("remaining", "calculating…".into(), p::text_muted()));
+        // No estimate is available (AC, full, or a driver that exposes
+        // neither time_to_* nor the energy/charge rate). "calculating…"
+        // implied it would resolve on its own, which it never did on Linux.
+        let label = if bat.is_charging {
+            "to full"
+        } else {
+            "remaining"
+        };
+        lines.push(kv(label, "—".into(), p::text_muted()));
     }
     if let Some(c) = bat.cycle_count {
         lines.push(kv("cycles", c.to_string(), p::text_primary()));
@@ -654,6 +662,34 @@ mod tests {
         assert!(text.contains("73%"), "missing percentage:\n{text}");
         assert!(text.contains("charging"), "missing state:\n{text}");
         assert!(text.contains("1.5 A"), "missing amperage suffix:\n{text}");
+    }
+
+    #[test]
+    fn draw_battery_unknown_remaining_is_dash_not_calculating() {
+        // Linux drivers that expose no estimate used to leave this line on
+        // "calculating…" forever. Unknown is now an honest em dash.
+        let pwr = PowerTick {
+            battery: Some(BatteryTick {
+                charge_pct: 76.0,
+                ..BatteryTick::default()
+            }),
+            ..PowerTick::default()
+        };
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_battery(f, f.area(), &pwr, GraphStyle::Bars);
+            })
+            .unwrap();
+
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(text.contains("remaining"), "missing label:\n{text}");
+        assert!(text.contains("—"), "missing placeholder:\n{text}");
+        assert!(
+            !text.contains("calculating"),
+            "still says calculating:\n{text}"
+        );
     }
 
     #[test]

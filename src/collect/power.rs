@@ -287,6 +287,16 @@ fn parse_linux_battery(path: &std::path::Path) -> BatteryTick {
     let status = read_trim(&path.join("status")).unwrap_or_default();
     bat.is_charging = status.eq_ignore_ascii_case("Charging");
     bat.fully_charged = status.eq_ignore_ascii_case("Full");
+    // Most drivers publish the estimate in seconds. Fall back to
+    // energy/charge over the measured rate when they don't. "Not charging"
+    // and "Unknown" have no meaningful estimate, so leave them empty.
+    bat.time_remaining_min = if bat.is_charging {
+        linux_time_min(path, "time_to_full").or_else(|| derive_linux_time_min(path, true))
+    } else if status.eq_ignore_ascii_case("Discharging") {
+        linux_time_min(path, "time_to_empty").or_else(|| derive_linux_time_min(path, false))
+    } else {
+        None
+    };
     bat.cycle_count = read_trim(&path.join("cycle_count")).and_then(|s| s.parse().ok());
     bat.voltage_v = read_trim(&path.join("voltage_now"))
         .and_then(|s| s.parse::<f32>().ok())
@@ -308,11 +318,71 @@ fn parse_linux_battery(path: &std::path::Path) -> BatteryTick {
     bat
 }
 
+/// Kernel-provided estimate: `time_to_empty_now` / `time_to_full_now`
+/// (seconds), with the optional `_avg` fallback. Zero is the kernel's
+/// "not applicable" sentinel and is ignored.
+#[cfg(any(target_os = "linux", test))]
+fn linux_time_min(path: &std::path::Path, stem: &str) -> Option<u32> {
+    ["_now", "_avg"].into_iter().find_map(|suffix| {
+        let secs =
+            read_trim(&path.join(format!("{stem}{suffix}"))).and_then(|s| s.parse::<u64>().ok())?;
+        let minutes = secs.div_ceil(60);
+        (minutes > 0 && minutes < 60_000).then_some(minutes as u32)
+    })
+}
+
+/// Fallback estimate for drivers with no `time_to_*` files: energy (µWh)
+/// over power (µW), or charge (µAh) over current (µA), both in hours.
+/// Charging measures the distance to full; discharging measures what is
+/// left.
+#[cfg(any(target_os = "linux", test))]
+fn derive_linux_time_min(path: &std::path::Path, charging: bool) -> Option<u32> {
+    let read = |name: &str| read_trim(&path.join(name)).and_then(|s| s.parse::<f64>().ok());
+    let from_rate = |now: f64, full: Option<f64>, rate: f64| -> Option<u32> {
+        if rate <= 0.0 {
+            return None;
+        }
+        let amount = if charging {
+            let full = full?;
+            if full <= now {
+                return None;
+            }
+            full - now
+        } else {
+            now
+        };
+        sane_minutes(amount / rate * 60.0)
+    };
+
+    if let (Some(now), Some(rate)) = (read("energy_now"), read("power_now")) {
+        if let Some(minutes) = from_rate(now, read("energy_full"), rate.abs()) {
+            return Some(minutes);
+        }
+    }
+    if let (Some(now), Some(rate)) = (read("charge_now"), read("current_now")) {
+        if let Some(minutes) = from_rate(now, read("charge_full"), rate.abs()) {
+            return Some(minutes);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sane_minutes(minutes: f64) -> Option<u32> {
+    if minutes.is_finite() && (1.0..60_000.0).contains(&minutes) {
+        Some(minutes.round() as u32)
+    } else {
+        None
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn derive_linux_power_w(path: &std::path::Path) -> Option<f32> {
-    // power_now is in microwatts; voltage*current is the fallback.
+    // power_now is in microwatts; voltage*current is the fallback. Both can
+    // be signed while discharging, but the tab shows "draw", so use the
+    // magnitude (the voltage*current fallback already did).
     if let Some(uw) = read_trim(&path.join("power_now")).and_then(|s| s.parse::<f32>().ok()) {
-        return Some(uw / 1_000_000.0);
+        return Some((uw / 1_000_000.0).abs());
     }
     let v_uv = read_trim(&path.join("voltage_now")).and_then(|s| s.parse::<f32>().ok())?;
     let c_ua = read_trim(&path.join("current_now")).and_then(|s| s.parse::<f32>().ok())?;
@@ -782,6 +852,97 @@ mod tests {
         assert_eq!(bat.charge_pct as i32, 100);
         assert!(bat.fully_charged);
         assert!(!bat.is_charging);
+    }
+
+    #[test]
+    fn linux_battery_reads_kernel_time_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "capacity", "76");
+        write_field(p, "status", "Discharging");
+        // 12120 s = 202 min, the value macsmc-battery publishes.
+        write_field(p, "time_to_empty_now", "12120");
+        let bat = parse_linux_battery(p);
+        assert_eq!(bat.time_remaining_min, Some(202));
+    }
+
+    #[test]
+    fn linux_battery_falls_back_to_average_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "status", "Discharging");
+        // 0 is the kernel's "not applicable" sentinel.
+        write_field(p, "time_to_empty_now", "0");
+        write_field(p, "time_to_empty_avg", "5400");
+        let bat = parse_linux_battery(p);
+        assert_eq!(bat.time_remaining_min, Some(90));
+    }
+
+    #[test]
+    fn linux_battery_reads_time_to_full_while_charging() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "status", "Charging");
+        write_field(p, "time_to_full_now", "3600");
+        write_field(p, "time_to_empty_now", "9999");
+        let bat = parse_linux_battery(p);
+        assert!(bat.is_charging);
+        assert_eq!(bat.time_remaining_min, Some(60));
+    }
+
+    #[test]
+    fn linux_battery_derives_remaining_from_energy_and_power() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "status", "Discharging");
+        write_field(p, "energy_now", "55381200"); // 55.38 Wh (µWh)
+        write_field(p, "power_now", "-23188000"); // 23.19 W (µW)
+        let bat = parse_linux_battery(p);
+        // 55.38 / 23.19 h ≈ 143 min.
+        assert_eq!(bat.time_remaining_min, Some(143));
+    }
+
+    #[test]
+    fn linux_battery_derives_time_to_full_from_charge_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "status", "Charging");
+        write_field(p, "charge_now", "2000000"); // 2 Ah (µAh)
+        write_field(p, "charge_full", "5000000"); // 5 Ah
+        write_field(p, "current_now", "1500000"); // 1.5 A (µA)
+        let bat = parse_linux_battery(p);
+        // 3 Ah / 1.5 A = 2 h.
+        assert_eq!(bat.time_remaining_min, Some(120));
+    }
+
+    #[test]
+    fn linux_battery_full_has_no_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "status", "Full");
+        write_field(p, "time_to_empty_now", "3600");
+        assert_eq!(parse_linux_battery(p).time_remaining_min, None);
+    }
+
+    #[test]
+    fn linux_battery_not_charging_has_no_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        write_field(p, "status", "Not charging");
+        write_field(p, "time_to_empty_now", "3600");
+        write_field(p, "time_to_full_now", "3600");
+        // Plugged in but idle: neither estimate applies.
+        assert_eq!(parse_linux_battery(p).time_remaining_min, None);
+    }
+
+    #[test]
+    fn linux_power_w_discharge_is_positive() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        // macsmc-battery reports power_now negative while discharging.
+        write_field(p, "power_now", "-23188000");
+        let w = derive_linux_power_w(p).unwrap();
+        assert!((w - 23.188).abs() < 1e-3, "expected 23.188 W, got {w}");
     }
 
     #[test]

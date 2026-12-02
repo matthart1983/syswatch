@@ -38,6 +38,10 @@ brackets are issues and pull requests.
   channels visible while the fans are stopped at idle. Unlabelled 0 RPM
   channels, the empty headers on desktop boards, stay hidden, and a
   `fan*_target` of 0 no longer renders as a 0 RPM target.
+- Linux power draw comes from hwmon's "Total System Power" reading when a
+  chip exposes it (Apple SMC), falling back to the battery estimate. Only
+  the hwmon reading is labelled whole-system power. A Linux host with
+  neither no longer shows the macOS `powermetrics` hint.
 
 ## [0.14.6] - 2026-11-29
 

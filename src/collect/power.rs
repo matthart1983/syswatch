@@ -143,6 +143,7 @@ fn sample_inner() -> PowerTick {
     // battery.
     if let Some(w) = collect_hwmon_system_power_w(Path::new("/sys/class/hwmon")) {
         tick.system_power_w = Some(w);
+        tick.system_power_is_total = true;
     }
 
     // Thermal zones.

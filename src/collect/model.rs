@@ -174,6 +174,13 @@ pub struct PowerTick {
     /// from /sys/class/power_supply on Linux. None when on AC and the platform
     /// can't measure draw without sudo (typical on macOS Apple Silicon).
     pub system_power_w: Option<f32>,
+    /// True when `system_power_w` is a whole-machine reading (hwmon "Total
+    /// System Power" on Apple SMC), false when it is the battery's own draw.
+    /// Only the label depends on it. Skipped by serde because recordings are
+    /// postcard-encoded and a new field would change the format, so a replay
+    /// shows the battery label.
+    #[serde(skip)]
+    pub system_power_is_total: bool,
     pub live_data_hint: Option<String>,
 }
 

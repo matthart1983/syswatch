@@ -308,7 +308,14 @@ fn draw_status(f: &mut Frame, area: Rect, pwr: &PowerTick) {
                     p::status_good()
                 },
                 format!("{:.1} W", w),
-                "whole-system power".into(),
+                // Only the hwmon total measures the whole machine. Battery
+                // `power_now` is what leaves the battery, which on AC is
+                // the charge rate, so it keeps the narrower label.
+                if pwr.system_power_is_total {
+                    "whole-system power".into()
+                } else {
+                    "system draw at the battery".into()
+                },
             ),
             None => (
                 p::text_muted(),
@@ -654,6 +661,7 @@ mod tests {
         let pwr = PowerTick {
             source: PowerSource::Battery,
             system_power_w: Some(15.5),
+            system_power_is_total: true,
             ..PowerTick::default()
         };
         let backend = TestBackend::new(80, 8);
@@ -673,6 +681,35 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn draw_status_battery_draw_keeps_battery_label() {
+        // Without the hwmon total the reading is the battery's own draw,
+        // which is not the whole machine.
+        let pwr = PowerTick {
+            source: PowerSource::Battery,
+            system_power_w: Some(9.0),
+            ..PowerTick::default()
+        };
+        let backend = TestBackend::new(80, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_status(f, f.area(), &pwr);
+            })
+            .unwrap();
+
+        let text = buffer_to_string(terminal.backend().buffer());
+        assert!(text.contains("9.0 W"), "missing draw:\n{text}");
+        assert!(
+            text.contains("system draw at the battery"),
+            "missing battery label:\n{text}"
+        );
+        assert!(
+            !text.contains("whole-system"),
+            "battery draw labelled as whole-system:\n{text}"
+        );
+    }
+
     #[test]
     fn draw_status_no_sensor_does_not_mention_powermetrics() {
         let pwr = PowerTick::default();

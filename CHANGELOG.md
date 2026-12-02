@@ -15,6 +15,16 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Added
+
+- Linux Apple Silicon GPU support (linux-aurora): utilization is derived from the
+  cumulative `busy_ns` counter in `agx_stats`, power from `power_mw`,
+  qualified renderer/tiler percentages are used directly where the firmware
+  reports them, and `gpu_memory` supplies resident user and kernel GPU
+  memory. Kernels without those files show a hint instead of an invented
+  reading. Apple's display controller, a DRM card that is not a GPU, is no
+  longer listed as "Unknown Unknown".
+
 ### Fixed
 
 - Linux battery time remaining is read from `time_to_empty_now` /
@@ -23,6 +33,11 @@ brackets are issues and pull requests.
   the line shows `—`.
 - Battery power draw shows the magnitude of `power_now`, so discharging
   MacBooks no longer display a negative wattage.
+- The Linux Power tab lists labelled fans that report 0 RPM instead of
+  saying no fans were found. Apple Silicon's `macsmc_hwmon` keeps both
+  channels visible while the fans are stopped at idle. Unlabelled 0 RPM
+  channels, the empty headers on desktop boards, stay hidden, and a
+  `fan*_target` of 0 no longer renders as a 0 RPM target.
 - Linux power draw comes from hwmon's "Total System Power" reading when a
   chip exposes it (Apple SMC), falling back to the battery estimate. Only
   the hwmon reading is labelled whole-system power. A Linux host with

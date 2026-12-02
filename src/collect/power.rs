@@ -395,10 +395,13 @@ fn collect_hwmon_temps(hwmon_root: &std::path::Path) -> Vec<ThermalZone> {
 /// scanning rather than assuming `1..=N`, and the rows are sorted so the
 /// panel doesn't reshuffle between ticks.
 ///
-/// A 0 RPM reading is kept: on Apple Silicon (`macsmc_hwmon`) the fans stop
-/// entirely at idle, and dropping them made the Power tab claim the machine
-/// had no fans at all. A 0 `target` is dropped, because it means "no target
-/// set", not "target the fans at 0 RPM".
+/// A 0 RPM reading is kept when the driver labels the channel: on Apple
+/// Silicon (`macsmc_hwmon`) the fans stop entirely at idle, and dropping them
+/// made the Power tab claim the machine had no fans at all. An unlabelled
+/// 0 RPM channel is skipped, because desktop Super I/O chips (nct6775, it87)
+/// expose every enabled header and read 0 for the empty ones. A 0 `target`
+/// is dropped, because it means "no target set", not "target the fans at
+/// 0 RPM".
 #[cfg(any(target_os = "linux", test))]
 fn collect_hwmon_fans(hwmon_root: &std::path::Path) -> Vec<FanTick> {
     let mut fans = Vec::new();
@@ -431,9 +434,12 @@ fn collect_hwmon_fans(hwmon_root: &std::path::Path) -> Vec<FanTick> {
             else {
                 continue;
             };
-            let name = read_trim(&chip.join(format!("fan{}_label", i)))
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| format!("fan{}", i));
+            let label =
+                read_trim(&chip.join(format!("fan{}_label", i))).filter(|label| !label.is_empty());
+            if rpm == 0 && label.is_none() {
+                continue;
+            }
+            let name = label.unwrap_or_else(|| format!("fan{}", i));
             let target_rpm = read_trim(&chip.join(format!("fan{}_target", i)))
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|&rpm| rpm > 0);
@@ -593,6 +599,27 @@ mod tests {
         // target=0 means "no target", not "spin at 0 RPM".
         assert_eq!(fans[0].target_rpm, None);
         assert_eq!(fans[1].name, "Fan 2");
+    }
+
+    #[test]
+    fn hwmon_skips_unlabelled_stopped_fans() {
+        // Super I/O chips expose every enabled header and read 0 RPM for the
+        // empty ones. Without a label there is no sign a fan is attached.
+        let dir = tempfile::tempdir().unwrap();
+        mk_fan_chip(
+            dir.path(),
+            "hwmon0",
+            "nct6797",
+            &[
+                (1, None, "1100", None),
+                (2, None, "0", None),
+                (3, None, "0", None),
+            ],
+        );
+        let fans = collect_hwmon_fans(dir.path());
+        assert_eq!(fans.len(), 1);
+        assert_eq!(fans[0].name, "fan1");
+        assert_eq!(fans[0].rpm, 1100);
     }
 
     #[test]

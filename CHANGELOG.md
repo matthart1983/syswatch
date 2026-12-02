@@ -25,6 +25,15 @@ brackets are issues and pull requests.
   reading. Apple's display controller, a DRM card that is not a GPU, is no
   longer listed as "Unknown Unknown".
 
+### Fixed
+
+- Linux battery time remaining is read from `time_to_empty_now` /
+  `time_to_full_now` (with `_avg` and energy ÷ power fallbacks) instead of
+  staying on "calculating…" forever. When no trustworthy estimate exists,
+  the line shows `—`.
+- Battery power draw shows the magnitude of `power_now`, so discharging
+  MacBooks no longer display a negative wattage.
+
 ## [0.14.6] - 2026-11-29
 
 ### Fixed

@@ -997,9 +997,9 @@ dependencies = [
 
 [[package]]
 name = "macpow"
-version = "0.1.19"
+version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d986455b70ece9bc1ce87b6addb206d0260e7814b0562bf995b7f55276926ff0"
+checksum = "f2a84b85461c945b1c18b77593bb67e2c5812df31ca97a0cb329420ebc6aaeb3"
 dependencies = [
  "anyhow",
  "core-foundation",

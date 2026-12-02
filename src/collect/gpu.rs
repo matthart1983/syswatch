@@ -503,11 +503,16 @@ fn discover_linux() -> (Vec<GpuTick>, Vec<Option<u32>>) {
             || device_path.join("agx_stats").is_file()
             || device_path.join("gpu_memory").is_file();
 
-        // Other platform DRM devices (Apple's `apple-drm` display-subsystem,
-        // for example) expose neither PCI IDs nor AGX telemetry. They are
-        // not GPUs, and showing them as "Unknown Unknown" is worse than
-        // hiding them.
-        if !is_apple && vendor_id.is_none() && device_id.is_none() {
+        // Apple's display controller (`apple-drm`) is a DRM card with no PCI
+        // IDs and no AGX telemetry. It is not a GPU, and showing it as
+        // "Unknown Unknown" is worse than hiding it. Only Apple nodes are
+        // skipped: vc4/v3d on a Raspberry Pi, panfrost and msm are real
+        // GPUs without PCI IDs and stay listed.
+        if !is_apple
+            && vendor_id.is_none()
+            && device_id.is_none()
+            && is_apple_platform_device(&device_path)
+        {
             continue;
         }
 
@@ -738,6 +743,23 @@ fn apple_gpu_name(device_path: &std::path::Path) -> Option<String> {
     parse_apple_compatible(&compatible)
 }
 
+/// True for any Apple device-tree node (an `apple,` entry in its compatible
+/// list) or a device bound to an Apple driver. Used to hide Apple's
+/// non-GPU DRM devices without touching other PCI-less GPUs.
+#[cfg(any(target_os = "linux", test))]
+fn is_apple_platform_device(device_path: &std::path::Path) -> bool {
+    let compatible = std::fs::read(device_path.join("of_node/compatible")).unwrap_or_default();
+    compatible_is_apple(&compatible)
+        || linux_driver_name(device_path).is_some_and(|d| d.starts_with("apple"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compatible_is_apple(compatible: &[u8]) -> bool {
+    compatible
+        .split(|&b| b == 0)
+        .any(|entry| entry.starts_with(b"apple,"))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn parse_apple_compatible(compatible: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(compatible).ok()?;
@@ -759,6 +781,42 @@ fn linux_driver_name(device_path: &std::path::Path) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
+/// Advance one Apple GPU's `busy_ns` baseline and return the utilisation
+/// to show this tick. `refresh()` rebuilds every device from the discovery
+/// copy, so a tick that computes no new rate must still return the last
+/// smoothed value, or the reading blanks between samples.
+#[cfg(any(target_os = "linux", test))]
+fn agx_step(state: &mut Option<AgxState>, busy_ns: u64, now: std::time::Instant) -> Option<f32> {
+    let st = state.get_or_insert(AgxState {
+        last_busy_ns: busy_ns,
+        last_at: now,
+        smoothed_pct: None,
+    });
+
+    // Counter reset (driver rebind, firmware restart): rebase without
+    // inventing a rate. `busy_ns` is monotonic otherwise.
+    if busy_ns < st.last_busy_ns {
+        st.last_busy_ns = busy_ns;
+        st.last_at = now;
+        return st.smoothed_pct;
+    }
+
+    let elapsed = now.saturating_duration_since(st.last_at);
+    // Legacy counters publish about once a second. A shorter window would
+    // divide a one-second delta by almost nothing and pin the reading at
+    // 100%; keep the old baseline so the next full window covers it all.
+    if elapsed < std::time::Duration::from_millis(900) {
+        return st.smoothed_pct;
+    }
+
+    if let Some(instant) = agx_util_from_counter(st.last_busy_ns, busy_ns, elapsed) {
+        st.smoothed_pct = Some(smooth_agx_util(st.smoothed_pct, instant, elapsed));
+        st.last_busy_ns = busy_ns;
+        st.last_at = now;
+    }
+    st.smoothed_pct
+}
+
 #[cfg(target_os = "linux")]
 fn refresh_apple(
     dev: &mut GpuTick,
@@ -777,6 +835,9 @@ fn refresh_apple(
         dev.live_data_hint = Some(HINT_LINUX_APPLE_NO_AGX.into());
         return;
     };
+    // `agx_stats` exists, so discovery's "needs agx_stats" hint is wrong
+    // from here on, even on ticks with no new utilisation sample.
+    dev.live_data_hint = None;
 
     if let Some(power_mw) = stats.power_mw {
         dev.power_w = Some(power_mw as f32 / 1000.0);
@@ -793,53 +854,18 @@ fn refresh_apple(
         dev.util_pct = Some(device_pct.clamp(0.0, 100.0));
         dev.renderer_util_pct = stats.util_renderer_pct.map(|v| v.clamp(0.0, 100.0));
         dev.tiler_util_pct = stats.util_tiler_pct.map(|v| v.clamp(0.0, 100.0));
-        dev.live_data_hint = None;
         return;
     }
 
-    let Some(busy_ns) = stats.busy_ns else {
-        dev.live_data_hint = Some(HINT_LINUX_APPLE_NO_BUSY.into());
-        return;
-    };
-
-    let current = match state {
-        Some(current) => current,
-        None => {
-            *state = Some(AgxState {
-                last_busy_ns: busy_ns,
-                last_at: now,
-                smoothed_pct: None,
-            });
-            return;
-        }
-    };
-
-    // Counter reset (driver rebind, firmware restart): rebase without
-    // inventing a rate. `busy_ns` is monotonic otherwise.
-    if busy_ns < current.last_busy_ns {
-        current.last_busy_ns = busy_ns;
-        current.last_at = now;
-        return;
+    match stats.busy_ns {
+        Some(busy_ns) => dev.util_pct = agx_step(state, busy_ns, now),
+        // A `stale` counter for one tick keeps the last reading; a firmware
+        // with no counter at all gets the hint.
+        None => match state.as_ref().and_then(|st| st.smoothed_pct) {
+            Some(pct) => dev.util_pct = Some(pct),
+            None => dev.live_data_hint = Some(HINT_LINUX_APPLE_NO_BUSY.into()),
+        },
     }
-
-    let elapsed = now.saturating_duration_since(current.last_at);
-    // Legacy counters publish about once a second. A shorter window would
-    // divide a one-second delta by almost nothing and pin the reading at
-    // 100%; keep the old baseline so the next full window covers it all.
-    if elapsed < std::time::Duration::from_millis(900) {
-        return;
-    }
-
-    let Some(instant) = agx_util_from_counter(current.last_busy_ns, busy_ns, elapsed) else {
-        return;
-    };
-    let smoothed = smooth_agx_util(current.smoothed_pct, instant, elapsed);
-    current.smoothed_pct = Some(smoothed);
-    current.last_busy_ns = busy_ns;
-    current.last_at = now;
-
-    dev.util_pct = Some(smoothed);
-    dev.live_data_hint = None;
 }
 
 /// Parse the DRM card number out of a `/sys/class/drm` entry name.
@@ -1201,8 +1227,9 @@ mod tests {
     // ── Apple AGX (linux-aurora) ──────────────────────────────────────
 
     use super::{
-        agx_util_from_counter, apple_gpu_name, parse_agx_stats, parse_apple_compatible,
-        parse_apple_gpu_memory, smooth_agx_util, AppleGpuMemory,
+        agx_step, agx_util_from_counter, apple_gpu_name, compatible_is_apple,
+        is_apple_platform_device, parse_agx_stats, parse_apple_compatible, parse_apple_gpu_memory,
+        smooth_agx_util, AppleGpuMemory,
     };
     use std::time::Duration;
 
@@ -1330,6 +1357,52 @@ user_kept 0
         );
         assert_eq!(parse_apple_compatible(b"brcm,bcm2711\0"), None);
         assert_eq!(parse_apple_compatible(b""), None);
+    }
+
+    #[test]
+    fn agx_step_keeps_the_reading_between_samples() {
+        let t0 = std::time::Instant::now();
+        let mut state = None;
+        // First sample only sets the baseline.
+        assert_eq!(agx_step(&mut state, 0, t0), None);
+        // Inside the 900 ms window there is nothing to show yet.
+        assert_eq!(
+            agx_step(&mut state, 100_000_000, t0 + Duration::from_millis(500)),
+            None
+        );
+        // A full window: 500 ms busy over 1 s.
+        let first = agx_step(&mut state, 500_000_000, t0 + Duration::from_secs(1)).unwrap();
+        assert!((first - 50.0).abs() < 0.01, "got {first}");
+        // A faster tick inside the next window keeps the reading instead of
+        // blanking it (refresh rebuilds the device every tick).
+        assert_eq!(
+            agx_step(&mut state, 600_000_000, t0 + Duration::from_millis(1500)),
+            Some(first)
+        );
+        // A counter reset rebases and still shows the last value.
+        assert_eq!(
+            agx_step(&mut state, 10, t0 + Duration::from_secs(2)),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn only_apple_platform_nodes_count_as_apple() {
+        assert!(compatible_is_apple(b"apple,display-subsystem\0"));
+        assert!(compatible_is_apple(b"vendor,thing\0apple,t6020-dcp\0"));
+        assert!(!compatible_is_apple(b"brcm,bcm2711-vc5\0"));
+        assert!(!compatible_is_apple(
+            b"rockchip,rk3588-mali\0arm,mali-valhall-csf\0"
+        ));
+        assert!(!compatible_is_apple(b""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let of_node = dir.path().join("of_node");
+        std::fs::create_dir_all(&of_node).unwrap();
+        std::fs::write(of_node.join("compatible"), b"brcm,bcm2711-v3d\0").unwrap();
+        assert!(!is_apple_platform_device(dir.path()));
+        std::fs::write(of_node.join("compatible"), b"apple,display-subsystem\0").unwrap();
+        assert!(is_apple_platform_device(dir.path()));
     }
 
     #[test]

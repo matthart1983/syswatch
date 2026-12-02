@@ -149,7 +149,7 @@ For recording without sitting at the terminal, `syswatch --record --keep 24h` ru
 
 Recordings (`R`, `--record`) and `S` snapshots contain every visible process's full command line, including any password or token passed as an argument. Only your user can read them, so check what's in one before you share it.
 
-**Honest about platform limits.** Where data needs sudo (`powermetrics` for fans, GPU temperature, and per-component power on Apple Silicon) the tab shows what we *can* get for free and a one-line note about what's gated. Nothing is faked, nothing prompts.
+**Honest about platform limits.** Where data needs sudo (`powermetrics` for fans and per-component power on Apple Silicon) the tab shows what we *can* get for free and a one-line note about what's gated. Nothing is faked, nothing prompts.
 
 **Non-interactive reports.** Four subcommands print a result and exit -- no TUI, no raw mode, safe to pipe into `jq` or drop into a script:
 

@@ -22,7 +22,8 @@ brackets are issues and pull requests.
   qualified renderer/tiler percentages are used directly where the firmware
   reports them, and `gpu_memory` supplies resident user and kernel GPU
   memory. Kernels without those files show a hint instead of an invented
-  reading.
+  reading. Apple's display controller, a DRM card that is not a GPU, is no
+  longer listed as "Unknown Unknown".
 
 ## [0.14.6] - 2026-11-29
 

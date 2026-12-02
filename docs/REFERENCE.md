@@ -149,7 +149,7 @@ For recording without sitting at the terminal, `syswatch --record --keep 24h` ru
 
 Recordings (`R`, `--record`) and `S` snapshots contain every visible process's full command line, including any password or token passed as an argument. Only your user can read them, so check what's in one before you share it.
 
-**Honest about platform limits.** Where data needs sudo (`powermetrics` for fans, per-component power, GPU util on Apple Silicon) the tab shows what we *can* get for free and a one-line note about what's gated. Nothing is faked, nothing prompts.
+**Honest about platform limits.** Where data needs sudo (`powermetrics` for fans and per-component power on Apple Silicon) the tab shows what we *can* get for free and a one-line note about what's gated. Nothing is faked, nothing prompts.
 
 **Non-interactive reports.** Four subcommands print a result and exit -- no TUI, no raw mode, safe to pipe into `jq` or drop into a script:
 
@@ -179,6 +179,8 @@ Lite's temp / fan / power vitals depend on platform sensors: Linux reads `/sys/c
 
 **No sudo, ever.** GPU utilization, VRAM, and the renderer/tiler split on Apple Silicon come from `ioreg` (`AGXAccelerator PerformanceStatistics`); GPU temperature, per-rail power, and fans come from IOReport + SMC. Linux reads sysfs (`/sys/class/drm`, thermal zones, hwmon). Where a figure genuinely needs elevated access, the tab says so rather than prompting.
 
+On Linux Apple Silicon the GPU has no `gpu_busy_percent` and no hwmon. Omarchy's linux-aurora kernel adds `agx_stats` and `gpu_memory` to the `drm/asahi` driver (upstream Asahi does not export them yet). The GPU tab uses them: utilization is derived from the cumulative `busy_ns` counter between samples, average power from `power_mw`, and qualified `util_*_percent` keys are used directly where the firmware reports them. `gpu_memory` supplies resident user and kernel GPU memory; with unified memory the chart falls back to system RAM for the denominator. A kernel without these files shows a one-line hint rather than a made-up percentage.
+
 **Behind cargo features** — NVIDIA live GPU stats (`gpu-nvidia`, `nvml-wrapper`).
 
 **ZFS.** On Linux hosts running ZFS, the ARC is counted as available memory rather than used. It is a filesystem cache that gives pages back under pressure, so leaving it in `used` reads as permanent memory pressure on a machine that has none.
@@ -191,7 +193,7 @@ src/
 ├── app.rs               Event loop, tab state, scrub plumbing
 ├── collect/             One Collector per subsystem; Snapshot the wire format
 │   ├── collector.rs     sysinfo-backed CPU/Mem/Procs/Net + dispatch
-│   ├── gpu.rs           ioreg AGXAccelerator / sysfs DRM / nvml
+│   ├── gpu.rs           ioreg AGXAccelerator / sysfs DRM / agx_stats / nvml
 │   ├── macos_sampler.rs Shared IOReport + SMC worker (GPU/power/fans)
 │   ├── power.rs         ioreg / pmset / sysfs power_supply
 │   ├── services.rs      launchctl / systemctl

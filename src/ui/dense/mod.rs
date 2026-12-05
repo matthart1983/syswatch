@@ -1010,11 +1010,7 @@ fn net_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
         .net
         .iter()
         .filter(|i| i.is_up)
-        .max_by(|a, b| {
-            (a.rx_rate + a.tx_rate)
-                .partial_cmp(&(b.rx_rate + b.tx_rate))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .max_by(|a, b| (a.rx_rate + a.tx_rate).total_cmp(&(b.rx_rate + b.tx_rate)))
         .map(|i| i.name.clone())
         .unwrap_or_else(|| "no link".into());
     let up_count = snap.net.iter().filter(|i| i.is_up).count();
@@ -2468,7 +2464,7 @@ mod tests {
                 .collect();
             h.push(&sn);
             let mut raw: Vec<&ProcTick> = sn.procs.iter().collect();
-            raw.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap());
+            raw.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
             let raw_ids: Vec<u32> = raw.iter().map(|p| p.pid).collect();
             let banded_ids: Vec<u32> = sorted_procs(&sn, &h, &st).iter().map(|p| p.pid).collect();
             if !prev_raw.is_empty() {

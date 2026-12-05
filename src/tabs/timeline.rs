@@ -305,11 +305,7 @@ fn derive_events(session: &[Snapshot], insights: &[Insight]) -> Vec<Event> {
         let top = snap
             .procs
             .iter()
-            .max_by(|a, b| {
-                a.cpu_pct
-                    .partial_cmp(&b.cpu_pct)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct))
             .map(|p| p.name.clone());
         if let (Some(prev), Some(curr)) = (&prev_top, &top) {
             if prev != curr {

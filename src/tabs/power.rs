@@ -62,8 +62,8 @@ fn draw_energy(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
         .collect();
     ranked.sort_by(|a, b| {
         b.power_w
-            .partial_cmp(&a.power_w)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .unwrap_or(0.0)
+            .total_cmp(&a.power_w.unwrap_or(0.0))
     });
 
     if ranked.is_empty() {

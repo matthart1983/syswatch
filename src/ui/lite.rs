@@ -584,7 +584,7 @@ pub fn cpu_temp_c(snap: &Snapshot) -> Option<f32> {
                 .thermal_zones
                 .iter()
                 .map(|z| z.temp_c)
-                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .max_by(|a, b| a.total_cmp(b))
         })
         .filter(|c| *c > 0.0)
 }
@@ -680,11 +680,7 @@ pub fn collect_procs(snap: &Snapshot, history: &History) -> Vec<LiteProc> {
         .iter()
         .map(|t| LiteProc::from_tick(t, history))
         .collect();
-    rows.sort_by(|a, b| {
-        b.cpu_pct
-            .partial_cmp(&a.cpu_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    rows.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
     rows
 }
 

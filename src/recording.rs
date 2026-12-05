@@ -54,6 +54,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -316,23 +317,42 @@ impl IdentityTracker {
     /// services delta with no prior list to fall back on) — a
     /// malformed record this tracker didn't itself produce, treated
     /// like any other corruption: stop here, keep what decoded so far.
-    fn decode(&mut self, tick: EncodedTick) -> Option<Snapshot> {
-        for identity in tick.new_procs {
+    ///
+    /// Everything the tick expands into is charged to `budget` before it
+    /// is copied: a row's identity strings and a reused services list
+    /// cost a few bytes on disk and their full size again in every tick
+    /// that refers to them.
+    fn decode(&mut self, tick: EncodedTick, budget: &mut Budget) -> Result<Snapshot, Stop> {
+        check_tick(&tick)?;
+        budget.charge(tick_bytes(&tick))?;
+        for mut identity in tick.new_procs {
+            budget
+                .charge(mem::size_of::<ProcIdentity>() as u64 + identity_text_bytes(&identity))?;
+            // A start time the views can't format is shown as unknown.
+            identity.start_time = identity.start_time.filter(|t| time_in_range(*t));
             self.known.insert(identity.pid, identity);
         }
         let services = match tick.services {
             Some(v) => {
+                budget.charge(services_bytes(&v))?;
                 self.last_services = Some(v.clone());
                 v
             }
-            None => self.last_services.clone()?,
+            None => {
+                let last = self.last_services.as_ref().ok_or(Stop::Tail)?;
+                budget.charge(services_bytes(last))?;
+                last.clone()
+            }
         };
-        let mut procs = Vec::with_capacity(tick.proc_volatile.len());
+        let rows = tick.proc_volatile.len();
+        budget.charge((rows as u64).saturating_mul(mem::size_of::<ProcTick>() as u64))?;
+        let mut procs = Vec::with_capacity(rows);
         for volatile in tick.proc_volatile {
-            let identity = self.known.get(&volatile.pid)?;
+            let identity = self.known.get(&volatile.pid).ok_or(Stop::Tail)?;
+            budget.charge(identity_text_bytes(identity))?;
             procs.push(volatile.into_proc(identity));
         }
-        Some(Snapshot {
+        Ok(Snapshot {
             t: tick.t,
             host: tick.host,
             cpu: tick.cpu,
@@ -486,6 +506,331 @@ impl Drop for Recorder {
     }
 }
 
+// ── Reader limits ───────────────────────────────────────────────────────
+//
+// A recording can come from anywhere, and every length in it is a claim.
+// The reader checks each one before acting on it, so the views behind it
+// can keep assuming a snapshot is the size and shape a collector produces.
+// For scale: a 60-tick block on a 235-process desktop is about 0.9 MiB
+// decompressed and about 7 MiB once decoded.
+
+/// Longest compressed block. Checked before any of it is read; real
+/// blocks are well under 1 MiB.
+const MAX_BLOCK_LEN: u64 = 64 << 20;
+/// Most a block may decompress to, about 280 times a typical block.
+const MAX_BLOCK_DECOMPRESSED: u64 = 256 << 20;
+/// Longest encoded tick. A tick is decoded in one piece before its
+/// lists can be counted, so this bounds that step. Real ticks are tens
+/// of KiB; a process table at the cap below is about 4 MiB.
+const MAX_RECORD_LEN: usize = 16 << 20;
+/// Most memory one block's snapshots may take once decoded, about 35
+/// times a typical block. Decompressed size doesn't bound this: identity
+/// strings and a reused services list are stored once and copied into
+/// every tick.
+const MAX_BLOCK_BYTES: u64 = 256 << 20;
+/// Most memory a whole recording may take once decoded. Replay keeps every
+/// snapshot, so this is its footprint: about five hours at a 1 s tick on
+/// that desktop. Smaller where the address space is.
+#[cfg(target_pointer_width = "64")]
+const MAX_SESSION_BYTES: u64 = 2 << 30;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_SESSION_BYTES: u64 = 512 << 20;
+/// Most ticks in one recording: 11 days at a 1 s tick. Replay keeps a
+/// slot per tick in a dozen series, whatever the ticks hold.
+const MAX_TICKS: usize = 1_000_000;
+
+/// Per-tick list lengths, each several times the largest machine we
+/// know of. Replay keeps a series per core and per GPU.
+const MAX_CORES: usize = 4096;
+/// The GPU tab lays out a card per GPU, and the layout solver's cost
+/// grows roughly with the cube of the card count: 64 cards take about a
+/// tenth of a second, 400 take most of a minute.
+const MAX_GPUS: usize = 64;
+const MAX_DISKS: usize = 4096;
+const MAX_INTERFACES: usize = 4096;
+const MAX_PROCS: usize = 65_536;
+const MAX_SERVICES: usize = 16_384;
+/// Thermal zones and fans, each.
+const MAX_SENSORS: usize = 1024;
+
+/// 9999-12-31T23:59:59Z in seconds since the epoch. Later times are
+/// outside what chrono can convert or the views can format.
+const MAX_TIME_SECS: u64 = 253_402_300_799;
+/// Largest magnitude kept for a rate or percentage, so that sums over
+/// the longest list stay finite. Real values are many orders below it.
+const MAX_MAGNITUDE: f64 = 1e15;
+
+/// The size limits a reader applies. Separate from the constants so
+/// tests can exercise each one without building gigabyte inputs.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    block_len: u64,
+    block_decompressed: u64,
+    record_len: usize,
+    block_bytes: u64,
+    session_bytes: u64,
+    ticks: usize,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        block_len: MAX_BLOCK_LEN,
+        block_decompressed: MAX_BLOCK_DECOMPRESSED,
+        record_len: MAX_RECORD_LEN,
+        block_bytes: MAX_BLOCK_BYTES,
+        session_bytes: MAX_SESSION_BYTES,
+        ticks: MAX_TICKS,
+    };
+}
+
+/// Why the reader stopped before the end of the file.
+#[derive(Debug)]
+enum Stop {
+    /// A cut-off or undecodable tail: keep what was read, report nothing.
+    Tail,
+    /// A limit or range check failed: the file is refused, with this reason.
+    Limit(String),
+}
+
+fn over(what: &str, got: u64, limit: u64) -> Stop {
+    Stop::Limit(format!("{what} is {got}, over the limit of {limit}"))
+}
+
+/// Running total of decoded bytes, for the current block and the file.
+#[derive(Debug)]
+struct Budget {
+    block: u64,
+    session: u64,
+    block_limit: u64,
+    session_limit: u64,
+}
+
+impl Budget {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            block: 0,
+            session: 0,
+            block_limit: limits.block_bytes,
+            session_limit: limits.session_bytes,
+        }
+    }
+
+    fn start_block(&mut self) {
+        self.block = 0;
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), Stop> {
+        self.block = self.block.saturating_add(bytes);
+        self.session = self.session.saturating_add(bytes);
+        if self.block > self.block_limit {
+            return Err(over(
+                "decoded size of one block in bytes",
+                self.block,
+                self.block_limit,
+            ));
+        }
+        if self.session > self.session_limit {
+            return Err(over(
+                "decoded size of the recording in bytes",
+                self.session,
+                self.session_limit,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn identity_text_bytes(p: &ProcIdentity) -> u64 {
+    (p.user.len() + p.name.len() + p.cmd.len()) as u64
+}
+
+fn services_bytes(services: &[ServiceTick]) -> u64 {
+    services
+        .iter()
+        .map(|s| (mem::size_of::<ServiceTick>() + s.name.len() + s.detail.len()) as u64)
+        .sum()
+}
+
+/// What a tick costs replay outside its process table and services list:
+/// the snapshot itself, a sample in each history series, and its lists.
+/// An estimate, rounded up.
+fn tick_bytes(tick: &EncodedTick) -> u64 {
+    let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    // The session ring's slot (with growth slack) and the scalar series.
+    let mut n = 2 * mem::size_of::<Snapshot>() + 256;
+    n += tick.host.hostname.len() + tick.host.os.len() + tick.host.cpu_model.len();
+    // One f32 in the snapshot, one in that core's series.
+    n += tick.cpu.per_core.len() * 12;
+    for d in &tick.disks {
+        n += mem::size_of::<DiskUsageTick>() + d.mount_point.len() + d.device.len();
+        n += d.fs_type.len();
+    }
+    for i in &tick.net {
+        n += mem::size_of::<InterfaceTick>() + i.name.len();
+    }
+    for g in &tick.gpus {
+        // Replay also keeps two series per GPU name.
+        n += mem::size_of::<GpuTick>() + 3 * g.name.len() + 768;
+        n += g.vendor.len() + opt(&g.driver) + opt(&g.live_data_hint);
+    }
+    for z in &tick.power.thermal_zones {
+        n += mem::size_of::<crate::collect::model::ThermalZone>() + z.name.len();
+    }
+    for f in &tick.power.fans {
+        n += mem::size_of::<crate::collect::model::FanTick>() + f.name.len();
+    }
+    n += opt(&tick.power.live_data_hint);
+    n as u64
+}
+
+fn time_in_range(t: SystemTime) -> bool {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|d| d.as_secs() <= MAX_TIME_SECS)
+}
+
+/// List lengths and the timestamp, checked before the tick is expanded.
+fn check_tick(tick: &EncodedTick) -> Result<(), Stop> {
+    let lists = [
+        ("CPU cores", tick.cpu.per_core.len(), MAX_CORES),
+        ("GPUs", tick.gpus.len(), MAX_GPUS),
+        ("filesystems", tick.disks.len(), MAX_DISKS),
+        ("network interfaces", tick.net.len(), MAX_INTERFACES),
+        ("processes", tick.proc_volatile.len(), MAX_PROCS),
+        ("new processes", tick.new_procs.len(), MAX_PROCS),
+        (
+            "services",
+            tick.services.as_ref().map_or(0, Vec::len),
+            MAX_SERVICES,
+        ),
+        ("thermal zones", tick.power.thermal_zones.len(), MAX_SENSORS),
+        ("fans", tick.power.fans.len(), MAX_SENSORS),
+    ];
+    for (what, len, limit) in lists {
+        if len > limit {
+            return Err(over(
+                &format!("number of {what} in one tick"),
+                len as u64,
+                limit as u64,
+            ));
+        }
+    }
+    if !time_in_range(tick.t) {
+        return Err(Stop::Limit(
+            "a tick's timestamp is outside the supported range (1970 to 9999)".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn finite32(v: &mut f32) {
+    *v = if v.is_finite() {
+        v.clamp(-(MAX_MAGNITUDE as f32), MAX_MAGNITUDE as f32)
+    } else {
+        0.0
+    };
+}
+
+fn finite64(v: &mut f64) {
+    *v = if v.is_finite() {
+        v.clamp(-MAX_MAGNITUDE, MAX_MAGNITUDE)
+    } else {
+        0.0
+    };
+}
+
+fn finite_opt32(v: &mut Option<f32>) {
+    if let Some(v) = v {
+        finite32(v);
+    }
+}
+
+fn finite_opt64(v: &mut Option<f64>) {
+    if let Some(v) = v {
+        finite64(v);
+    }
+}
+
+/// Replace every NaN or infinity in a decoded snapshot with 0. A
+/// collector never produces one, and the views sort, sum and scale these
+/// fields on that assumption.
+///
+/// When adding a float field to a model struct, add it here too.
+fn make_finite(snap: &mut Snapshot) {
+    let cpu = &mut snap.cpu;
+    for v in [
+        &mut cpu.load_1,
+        &mut cpu.load_5,
+        &mut cpu.load_15,
+        &mut cpu.usage_pct,
+    ] {
+        finite32(v);
+    }
+    cpu.per_core.iter_mut().for_each(finite32);
+    for d in &mut snap.disks {
+        finite32(&mut d.usage_pct);
+    }
+    finite64(&mut snap.disk_io.read_rate);
+    finite64(&mut snap.disk_io.write_rate);
+    for i in &mut snap.net {
+        finite64(&mut i.rx_rate);
+        finite64(&mut i.tx_rate);
+    }
+    for p in &mut snap.procs {
+        finite32(&mut p.cpu_pct);
+        finite64(&mut p.io_read_rate);
+        finite64(&mut p.io_write_rate);
+        finite_opt64(&mut p.net_rx_rate);
+        finite_opt64(&mut p.net_tx_rate);
+        finite_opt32(&mut p.gpu_pct);
+        finite_opt32(&mut p.power_w);
+    }
+    for g in &mut snap.gpus {
+        finite_opt32(&mut g.util_pct);
+        finite_opt32(&mut g.renderer_util_pct);
+        finite_opt32(&mut g.tiler_util_pct);
+        finite_opt32(&mut g.temp_c);
+        finite_opt32(&mut g.power_w);
+    }
+    if let Some(b) = &mut snap.power.battery {
+        finite32(&mut b.charge_pct);
+        finite_opt32(&mut b.health_pct);
+        finite_opt32(&mut b.temp_c);
+        finite_opt32(&mut b.voltage_v);
+    }
+    for z in &mut snap.power.thermal_zones {
+        finite32(&mut z.temp_c);
+    }
+    finite_opt32(&mut snap.power.system_power_w);
+    if let Some(p) = &mut snap.pressure {
+        for v in [
+            &mut p.cpu_some,
+            &mut p.mem_some,
+            &mut p.mem_full,
+            &mut p.io_some,
+            &mut p.io_full,
+        ] {
+            finite32(v);
+        }
+    }
+}
+
+/// Decompress one block, stopping once the output passes `limit` rather
+/// than after producing all of it.
+fn decompress(compressed: &[u8], limit: u64) -> Result<Vec<u8>, Stop> {
+    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|_| Stop::Tail)?;
+    let mut out = Vec::new();
+    decoder
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| Stop::Tail)?;
+    if out.len() as u64 > limit {
+        return Err(Stop::Limit(format!(
+            "a block decompresses to more than the limit of {limit} bytes"
+        )));
+    }
+    Ok(out)
+}
+
 // ── Reader ───────────────────────────────────────────────────────────────
 
 /// Streaming reader over a .swr file. Decompresses and decodes one
@@ -500,11 +845,20 @@ impl Drop for Recorder {
 /// just stops (`next()` returns `None`) at the first bad block or
 /// record rather than erroring, so a recording cut off by a crash
 /// still replays everything captured before that point.
+///
+/// A file that exceeds one of the reader limits above is different: it
+/// isn't a recording cut short, so iteration stops there too, but
+/// [`RecordingReader::finish`] then returns the reason and [`read`] and
+/// [`count`] fail with it.
 pub struct RecordingReader {
     reader: BufReader<File>,
     tracker: IdentityTracker,
     pending: VecDeque<Snapshot>,
     done: bool,
+    limits: Limits,
+    budget: Budget,
+    ticks: usize,
+    refused: Option<String>,
 }
 
 impl RecordingReader {
@@ -517,66 +871,107 @@ impl RecordingReader {
             tracker: IdentityTracker::default(),
             pending: VecDeque::new(),
             done: false,
+            limits: Limits::DEFAULT,
+            budget: Budget::new(&Limits::DEFAULT),
+            ticks: 0,
+            refused: None,
         })
     }
 
-    /// Decompress and decode the next block, filling `pending`. Leaves
-    /// `pending` empty and sets `done` on EOF, a truncated block, or a
-    /// record that fails to decode — the tolerant-tail contract.
-    fn fill(&mut self) {
-        let mut block_len_buf = [0u8; 4];
-        match self.reader.read_exact(&mut block_len_buf) {
-            Ok(()) => {}
-            Err(_) => {
-                self.done = true;
-                return;
-            }
-        }
-        let block_len = u32::from_le_bytes(block_len_buf) as usize;
-        let mut compressed = vec![0u8; block_len];
-        if self.reader.read_exact(&mut compressed).is_err() {
-            self.done = true;
-            return;
-        }
-        let decompressed = match zstd::stream::decode_all(compressed.as_slice()) {
-            Ok(d) => d,
-            Err(_) => {
-                self.done = true;
-                return;
-            }
-        };
+    #[cfg(test)]
+    fn open_with(path: &Path, limits: Limits) -> Result<Self> {
+        let mut reader = Self::open(path)?;
+        reader.limits = limits;
+        reader.budget = Budget::new(&limits);
+        Ok(reader)
+    }
 
-        let mut pos = 0usize;
-        while pos + 4 <= decompressed.len() {
-            let len = u32::from_le_bytes(decompressed[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            if pos + len > decompressed.len() {
-                self.done = true;
-                return;
-            }
-            let record = &decompressed[pos..pos + len];
-            pos += len;
-            match postcard::from_bytes::<EncodedTick>(record) {
-                Ok(tick) => match self.tracker.decode(tick) {
-                    Some(mut s) => {
-                        // Scrub on read, not just on capture: a recording
-                        // can be handed over by someone else, and may
-                        // predate the scrubbing in `Collector::sample`
-                        // (issue #21).
-                        crate::collect::sanitize::scrub_snapshot(&mut s);
-                        self.pending.push_back(s);
-                    }
-                    None => {
-                        self.done = true;
-                        return;
-                    }
-                },
-                Err(_) => {
-                    self.done = true;
-                    return;
-                }
+    /// Call once iteration has ended. `Ok` if the reader reached the end
+    /// of the file or a cut-off tail; an error naming the limit if it
+    /// refused the rest of the file.
+    pub fn finish(self) -> Result<()> {
+        match self.refused {
+            Some(reason) => Err(anyhow!(reason)),
+            None => Ok(()),
+        }
+    }
+
+    /// Decompress and decode the next block, filling `pending`. Sets
+    /// `done` on EOF, a truncated block, or a record that fails to
+    /// decode — the tolerant-tail contract — and on a failed limit
+    /// check, which it also records for [`Self::finish`].
+    fn fill(&mut self) {
+        if let Err(stop) = self.read_block() {
+            self.done = true;
+            if let Stop::Limit(reason) = stop {
+                self.refused = Some(reason);
             }
         }
+    }
+
+    fn read_block(&mut self) -> Result<(), Stop> {
+        let mut block_len_buf = [0u8; 4];
+        self.reader
+            .read_exact(&mut block_len_buf)
+            .map_err(|_| Stop::Tail)?;
+        let block_len = u64::from(u32::from_le_bytes(block_len_buf));
+        if block_len > self.limits.block_len {
+            return Err(over(
+                "length of a compressed block in bytes",
+                block_len,
+                self.limits.block_len,
+            ));
+        }
+        // Grows as bytes arrive, so a length the file doesn't back up
+        // costs nothing.
+        let mut compressed = Vec::new();
+        (&mut self.reader)
+            .take(block_len)
+            .read_to_end(&mut compressed)
+            .map_err(|_| Stop::Tail)?;
+        if compressed.len() as u64 != block_len {
+            return Err(Stop::Tail);
+        }
+        let decompressed = decompress(&compressed, self.limits.block_decompressed)?;
+        drop(compressed);
+        self.budget.start_block();
+
+        // Checked throughout: a record length is a u32, and on a 32-bit
+        // target `pos + len` can pass `usize::MAX`.
+        let mut pos = 0usize;
+        while let Some(head) = pos
+            .checked_add(4)
+            .and_then(|body| decompressed.get(pos..body))
+        {
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            if len > self.limits.record_len {
+                return Err(over(
+                    "length of an encoded tick in bytes",
+                    len as u64,
+                    self.limits.record_len as u64,
+                ));
+            }
+            let body = pos + 4;
+            let end = body.checked_add(len).ok_or(Stop::Tail)?;
+            let record = decompressed.get(body..end).ok_or(Stop::Tail)?;
+            pos = end;
+            let tick = postcard::from_bytes::<EncodedTick>(record).map_err(|_| Stop::Tail)?;
+            if self.ticks >= self.limits.ticks {
+                return Err(Stop::Limit(format!(
+                    "more than {} ticks in one recording",
+                    self.limits.ticks
+                )));
+            }
+            let mut s = self.tracker.decode(tick, &mut self.budget)?;
+            // Scrub on read, not just on capture: a recording can be
+            // handed over by someone else, and may predate the scrubbing
+            // in `Collector::sample` (issue #21).
+            crate::collect::sanitize::scrub_snapshot(&mut s);
+            make_finite(&mut s);
+            self.ticks += 1;
+            self.pending.push_back(s);
+        }
+        Ok(())
     }
 }
 
@@ -603,7 +998,10 @@ impl Iterator for RecordingReader {
 /// the simplest way to assert on what got written.
 #[allow(dead_code)]
 pub fn read(path: &Path) -> Result<Vec<Snapshot>> {
-    Ok(RecordingReader::open(path)?.collect())
+    let mut reader = RecordingReader::open(path)?;
+    let snaps = reader.by_ref().collect();
+    reader.finish()?;
+    Ok(snaps)
 }
 
 /// Count the ticks in a .swr file without holding them all in memory
@@ -617,7 +1015,10 @@ pub fn read(path: &Path) -> Result<Vec<Snapshot>> {
 /// (v3's whole point), so it's cheap next to holding two full copies
 /// of a long recording in memory.
 pub fn count(path: &Path) -> Result<usize> {
-    Ok(RecordingReader::open(path)?.count())
+    let mut reader = RecordingReader::open(path)?;
+    let ticks = reader.by_ref().count();
+    reader.finish()?;
+    Ok(ticks)
 }
 
 // ── Unattended recording (`syswatch --record --keep`) ──────────────────
@@ -1766,6 +2167,534 @@ mod tests {
         file.extend_from_slice(&frame);
         fs::write(&legacy, file).unwrap();
         assert!(read(&legacy).unwrap().is_empty());
+    }
+
+    // ── Reader limits ────────────────────────────────────────────────
+
+    const NO_LIMITS: Limits = Limits {
+        block_len: u64::MAX,
+        block_decompressed: u64::MAX,
+        record_len: usize::MAX,
+        block_bytes: u64::MAX,
+        session_bytes: u64::MAX,
+        ticks: usize::MAX,
+    };
+
+    fn tick_at(secs: u64) -> EncodedTick {
+        IdentityTracker::default().encode(&snap_at(secs))
+    }
+
+    /// Length-prefixed postcard records: one block's decompressed bytes.
+    fn records(ticks: &[EncodedTick]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for tick in ticks {
+            let bytes = postcard::to_allocvec(tick).unwrap();
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    /// A recording made of the given decompressed blocks.
+    fn write_blocks(path: &Path, blocks: &[Vec<u8>]) {
+        let mut file = Vec::new();
+        write_header(&mut file).unwrap();
+        for block in blocks {
+            let compressed = zstd::stream::encode_all(block.as_slice(), ZSTD_LEVEL).unwrap();
+            file.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            file.extend_from_slice(&compressed);
+        }
+        fs::write(path, file).unwrap();
+    }
+
+    fn write_ticks(path: &Path, ticks: &[EncodedTick]) {
+        write_blocks(path, &[records(ticks)]);
+    }
+
+    fn read_with(path: &Path, limits: Limits) -> Result<Vec<Snapshot>> {
+        let mut reader = RecordingReader::open_with(path, limits)?;
+        let snaps = reader.by_ref().collect();
+        reader.finish()?;
+        Ok(snaps)
+    }
+
+    fn refusal(result: Result<Vec<Snapshot>>) -> String {
+        format!("{:#}", result.expect_err("the file should be refused"))
+    }
+
+    #[test]
+    fn rejects_a_block_longer_than_the_limit_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for claimed in [MAX_BLOCK_LEN as u32 + 1, 1 << 31, u32::MAX] {
+            let path = dir.path().join(format!("{claimed}.swr"));
+            let mut file = Vec::new();
+            write_header(&mut file).unwrap();
+            file.extend_from_slice(&claimed.to_le_bytes());
+            file.extend_from_slice(&[0u8; 16]);
+            fs::write(&path, file).unwrap();
+            let why = refusal(read(&path));
+            assert!(why.contains("compressed block"), "{why}");
+            assert!(count(&path).is_err());
+        }
+    }
+
+    /// A length within the limit that the file doesn't back up is the
+    /// truncated-tail case, as before, and reserves no memory for it.
+    #[test]
+    fn a_block_length_at_the_limit_with_no_data_is_a_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.swr");
+        let mut file = Vec::new();
+        write_header(&mut file).unwrap();
+        file.extend_from_slice(&(MAX_BLOCK_LEN as u32).to_le_bytes());
+        file.extend_from_slice(&[0u8; 16]);
+        fs::write(&path, file).unwrap();
+        assert!(read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_length_limit_is_inclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.swr");
+        write_ticks(&path, &[tick_at(1), tick_at(2)]);
+        let block_len = fs::metadata(&path).unwrap().len() - 6 - 4;
+        let at = Limits {
+            block_len,
+            ..NO_LIMITS
+        };
+        assert_eq!(read_with(&path, at).unwrap().len(), 2);
+        let under = Limits {
+            block_len: block_len - 1,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, under)).contains("compressed block"));
+    }
+
+    #[test]
+    fn rejects_a_block_that_decompresses_past_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zeros.swr");
+        // A megabyte of zero-length records: a few dozen bytes on disk.
+        let block = vec![0u8; 1 << 20];
+        write_blocks(&path, std::slice::from_ref(&block));
+        assert!(fs::metadata(&path).unwrap().len() < 1024);
+        let at = Limits {
+            block_decompressed: block.len() as u64,
+            ..NO_LIMITS
+        };
+        // Zero-length records don't decode, so nothing comes back, but
+        // the block itself is within the limit.
+        assert!(read_with(&path, at).unwrap().is_empty());
+        let under = Limits {
+            block_decompressed: block.len() as u64 - 1,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, under)).contains("decompresses"));
+    }
+
+    #[test]
+    fn decompress_stops_at_the_limit() {
+        let compressed = zstd::stream::encode_all(&[7u8; 4096][..], ZSTD_LEVEL).unwrap();
+        assert_eq!(decompress(&compressed, 4096).unwrap(), vec![7u8; 4096]);
+        assert!(matches!(decompress(&compressed, 4095), Err(Stop::Limit(_))));
+        assert!(matches!(decompress(&[0xFF; 16], 4096), Err(Stop::Tail)));
+    }
+
+    #[test]
+    fn rejects_a_record_longer_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.swr");
+        let tick = tick_at(1);
+        let len = postcard::to_allocvec(&tick).unwrap().len();
+        write_ticks(&path, &[tick]);
+        let at = Limits {
+            record_len: len,
+            ..NO_LIMITS
+        };
+        assert_eq!(read_with(&path, at).unwrap().len(), 1);
+        let under = Limits {
+            record_len: len - 1,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, under)).contains("encoded tick"));
+    }
+
+    /// A record length that runs past the end of its block, including
+    /// one that would wrap `pos + len` on a 32-bit target, ends the
+    /// read quietly and keeps the ticks before it.
+    #[test]
+    fn a_record_length_past_the_end_of_its_block_keeps_earlier_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        for claimed in [1000u32, u32::MAX - 3, u32::MAX] {
+            let path = dir.path().join(format!("{claimed}.swr"));
+            let mut block = records(&[tick_at(1)]);
+            block.extend_from_slice(&claimed.to_le_bytes());
+            block.extend_from_slice(&[0u8; 8]);
+            write_blocks(&path, &[block]);
+            assert_eq!(read_with(&path, NO_LIMITS).unwrap().len(), 1);
+        }
+    }
+
+    /// One identity with a long command line, referred to by many rows:
+    /// small on disk and after decompression, large once every row has
+    /// its own copy.
+    fn tick_with_repeated_identity(cmd_len: usize, rows: usize) -> EncodedTick {
+        let p = proc(7, "worker", 1.0);
+        // Set on the identity itself: this is what a file can hold,
+        // whatever the recorder would have written.
+        let identity = ProcIdentity {
+            cmd: "x".repeat(cmd_len),
+            ..ProcIdentity::from_proc(&p)
+        };
+        let mut tick = tick_at(1);
+        tick.proc_volatile = vec![ProcVolatile::from_proc(&p); rows];
+        tick.new_procs = vec![identity];
+        tick
+    }
+
+    #[test]
+    fn identity_copies_count_against_the_block_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            block_bytes: 1 << 20,
+            ..NO_LIMITS
+        };
+
+        let few = dir.path().join("few.swr");
+        write_ticks(&few, &[tick_with_repeated_identity(64 << 10, 4)]);
+        let snaps = read_with(&few, limits).unwrap();
+        assert_eq!(snaps[0].procs.len(), 4);
+        assert_eq!(snaps[0].procs[3].cmd.len(), 64 << 10);
+
+        let many = dir.path().join("many.swr");
+        write_ticks(&many, &[tick_with_repeated_identity(64 << 10, 100)]);
+        assert!(fs::metadata(&many).unwrap().len() < 4096);
+        assert!(refusal(read_with(&many, limits)).contains("one block"));
+    }
+
+    #[test]
+    fn a_reused_services_list_counts_against_the_block_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            block_bytes: 1 << 20,
+            ..NO_LIMITS
+        };
+        let mut first = tick_at(1);
+        first.services = Some(vec![ServiceTick {
+            name: "unit".into(),
+            detail: "d".repeat(64 << 10),
+            ..Default::default()
+        }]);
+        let reuse = |n: u64| {
+            let mut ticks = vec![first.clone()];
+            ticks.extend((0..n).map(|i| EncodedTick {
+                services: None,
+                ..tick_at(2 + i)
+            }));
+            ticks
+        };
+
+        let few = dir.path().join("few.swr");
+        write_ticks(&few, &reuse(4));
+        let snaps = read_with(&few, limits).unwrap();
+        assert_eq!(snaps.len(), 5);
+        assert_eq!(snaps[4].services[0].detail.len(), 64 << 10);
+
+        let many = dir.path().join("many.swr");
+        write_ticks(&many, &reuse(100));
+        assert!(refusal(read_with(&many, limits)).contains("one block"));
+    }
+
+    /// Each block is within the block budget; the file as a whole isn't.
+    #[test]
+    fn the_session_budget_spans_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = records(&[tick_with_repeated_identity(64 << 10, 8)]);
+        let limits = Limits {
+            block_bytes: 1 << 20,
+            session_bytes: 2 << 20,
+            ..NO_LIMITS
+        };
+
+        let fits = dir.path().join("fits.swr");
+        write_blocks(&fits, &vec![block.clone(); 3]);
+        assert_eq!(read_with(&fits, limits).unwrap().len(), 3);
+
+        let over = dir.path().join("over.swr");
+        write_blocks(&over, &vec![block; 5]);
+        assert!(refusal(read_with(&over, limits)).contains("the recording"));
+    }
+
+    #[test]
+    fn rejects_more_ticks_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            ticks: 5,
+            ..NO_LIMITS
+        };
+        let ticks: Vec<EncodedTick> = (1..=6).map(tick_at).collect();
+
+        let at = dir.path().join("at.swr");
+        write_ticks(&at, &ticks[..5]);
+        assert_eq!(read_with(&at, limits).unwrap().len(), 5);
+
+        let over = dir.path().join("over.swr");
+        write_ticks(&over, &ticks);
+        assert!(refusal(read_with(&over, limits)).contains("more than 5 ticks"));
+    }
+
+    /// Ticks with nothing in them still cost replay a slot each, so the
+    /// tick count alone runs into the session budget.
+    #[test]
+    fn empty_ticks_count_against_the_session_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty-ticks.swr");
+        let ticks: Vec<EncodedTick> = (1..=100).map(tick_at).collect();
+        write_ticks(&path, &ticks);
+        let limits = Limits {
+            session_bytes: 50 * mem::size_of::<Snapshot>() as u64,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, limits)).contains("the recording"));
+        assert_eq!(read(&path).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn per_tick_list_lengths_are_capped() {
+        let cores = |n: usize| {
+            let mut tick = tick_at(1);
+            tick.cpu.per_core = vec![1.0; n];
+            tick
+        };
+        assert!(check_tick(&cores(MAX_CORES)).is_ok());
+        assert!(check_tick(&cores(MAX_CORES + 1)).is_err());
+
+        let mut tick = tick_at(1);
+        tick.gpus = vec![GpuTick::default(); MAX_GPUS];
+        assert!(check_tick(&tick).is_ok());
+        tick.gpus.push(GpuTick::default());
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.disks = vec![DiskUsageTick::default(); MAX_DISKS];
+        assert!(check_tick(&tick).is_ok());
+        tick.disks.push(DiskUsageTick::default());
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.net = vec![InterfaceTick::default(); MAX_INTERFACES];
+        assert!(check_tick(&tick).is_ok());
+        tick.net.push(InterfaceTick::default());
+        assert!(check_tick(&tick).is_err());
+
+        let row = ProcVolatile::from_proc(&proc(1, "a", 0.0));
+        let mut tick = tick_at(1);
+        tick.proc_volatile = vec![row.clone(); MAX_PROCS];
+        assert!(check_tick(&tick).is_ok());
+        tick.proc_volatile.push(row);
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.new_procs = vec![ProcIdentity::from_proc(&proc(1, "a", 0.0)); MAX_PROCS + 1];
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.services = Some(vec![ServiceTick::default(); MAX_SERVICES]);
+        assert!(check_tick(&tick).is_ok());
+        tick.services = Some(vec![ServiceTick::default(); MAX_SERVICES + 1]);
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.power.thermal_zones = vec![Default::default(); MAX_SENSORS];
+        tick.power.fans = vec![Default::default(); MAX_SENSORS];
+        assert!(check_tick(&tick).is_ok());
+        tick.power.fans.push(Default::default());
+        assert!(check_tick(&tick).is_err());
+        tick.power.fans.pop();
+        tick.power.thermal_zones.push(Default::default());
+        assert!(check_tick(&tick).is_err());
+    }
+
+    #[test]
+    fn a_tick_with_too_many_cores_is_refused_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tick = tick_at(2);
+        tick.cpu.per_core = vec![1.0; MAX_CORES];
+
+        let at = dir.path().join("at.swr");
+        write_ticks(&at, &[tick_at(1), tick.clone()]);
+        assert_eq!(read(&at).unwrap()[1].cpu.per_core.len(), MAX_CORES);
+
+        tick.cpu.per_core.push(1.0);
+        let over = dir.path().join("over.swr");
+        write_ticks(&over, &[tick_at(1), tick]);
+        assert!(refusal(read(&over)).contains("CPU cores"));
+        assert!(count(&over).is_err());
+        // The streaming reader still hands over the ticks before it.
+        assert_eq!(RecordingReader::open(&over).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_a_tick_time_past_the_supported_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = dir.path().join("latest.swr");
+        write_ticks(&latest, &[tick_at(MAX_TIME_SECS)]);
+        let snaps = read(&latest).unwrap();
+        // The conversion every view performs.
+        let shown: DateTime<Local> = snaps[0].t.into();
+        assert!(!shown.format("%Y-%m-%d %H:%M:%S").to_string().is_empty());
+
+        for secs in [MAX_TIME_SECS + 1, 10_000_000_000_000, i64::MAX as u64] {
+            let path = dir.path().join(format!("{secs}.swr"));
+            write_ticks(&path, &[tick_at(secs)]);
+            assert!(refusal(read(&path)).contains("timestamp"), "{secs}");
+        }
+    }
+
+    #[test]
+    fn a_start_time_past_the_supported_range_reads_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start.swr");
+        let at = |secs: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let mut tick = tick_at(1);
+        for (pid, start) in [
+            (1, at(1_700_000_000)),
+            (2, at(MAX_TIME_SECS)),
+            (3, at(MAX_TIME_SECS + 1)),
+            (4, at(i64::MAX as u64)),
+            (5, None),
+        ] {
+            let p = ProcTick {
+                start_time: start,
+                ..proc(pid, "p", 0.0)
+            };
+            tick.new_procs.push(ProcIdentity::from_proc(&p));
+            tick.proc_volatile.push(ProcVolatile::from_proc(&p));
+        }
+        write_ticks(&path, &[tick]);
+        let procs = &read(&path).unwrap()[0].procs;
+        assert_eq!(procs[0].start_time, at(1_700_000_000));
+        assert_eq!(procs[1].start_time, at(MAX_TIME_SECS));
+        assert_eq!(procs[2].start_time, None);
+        assert_eq!(procs[3].start_time, None);
+        assert_eq!(procs[4].start_time, None);
+    }
+
+    #[test]
+    fn non_finite_numbers_read_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floats.swr");
+        let mut snap = snap_at(1);
+        snap.cpu.usage_pct = f32::NAN;
+        snap.cpu.load_1 = f32::INFINITY;
+        snap.cpu.per_core = vec![f32::NAN, 12.5, f32::NEG_INFINITY];
+        snap.disk_io.read_rate = f64::NAN;
+        snap.disks = vec![DiskUsageTick {
+            usage_pct: f32::NAN,
+            ..Default::default()
+        }];
+        snap.net = vec![InterfaceTick {
+            rx_rate: f64::INFINITY,
+            tx_rate: 2048.0,
+            ..Default::default()
+        }];
+        snap.gpus = vec![GpuTick {
+            util_pct: Some(f32::NAN),
+            temp_c: Some(61.0),
+            ..Default::default()
+        }];
+        snap.power.system_power_w = Some(f32::INFINITY);
+        snap.power.battery = Some(crate::collect::model::BatteryTick {
+            charge_pct: f32::NAN,
+            health_pct: Some(f32::NAN),
+            ..Default::default()
+        });
+        snap.power.thermal_zones = vec![crate::collect::model::ThermalZone {
+            name: "cpu".into(),
+            temp_c: f32::NAN,
+        }];
+        snap.pressure = Some(PressureTick {
+            cpu_some: f32::NAN,
+            io_full: 3.5,
+            ..Default::default()
+        });
+        snap.procs = vec![ProcTick {
+            cpu_pct: f32::NAN,
+            io_read_rate: f64::NEG_INFINITY,
+            io_write_rate: 4096.0,
+            net_rx_rate: Some(f64::NAN),
+            gpu_pct: Some(f32::INFINITY),
+            power_w: Some(f32::NAN),
+            ..proc(1, "p", 0.0)
+        }];
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&snap).unwrap();
+        }
+        let s = &read(&path).unwrap()[0];
+        assert_eq!(s.cpu.usage_pct, 0.0);
+        assert_eq!(s.cpu.load_1, 0.0);
+        assert_eq!(s.cpu.per_core, vec![0.0, 12.5, 0.0]);
+        assert_eq!(s.disk_io.read_rate, 0.0);
+        assert_eq!(s.disks[0].usage_pct, 0.0);
+        assert_eq!((s.net[0].rx_rate, s.net[0].tx_rate), (0.0, 2048.0));
+        assert_eq!(s.gpus[0].util_pct, Some(0.0));
+        assert_eq!(s.gpus[0].temp_c, Some(61.0));
+        assert_eq!(s.power.system_power_w, Some(0.0));
+        let battery = s.power.battery.as_ref().unwrap();
+        assert_eq!((battery.charge_pct, battery.health_pct), (0.0, Some(0.0)));
+        assert_eq!(s.power.thermal_zones[0].temp_c, 0.0);
+        let pressure = s.pressure.unwrap();
+        assert_eq!((pressure.cpu_some, pressure.io_full), (0.0, 3.5));
+        let p = &s.procs[0];
+        assert_eq!(p.cpu_pct, 0.0);
+        assert_eq!((p.io_read_rate, p.io_write_rate), (0.0, 4096.0));
+        assert_eq!(p.net_rx_rate, Some(0.0));
+        assert_eq!(p.net_tx_rate, None);
+        assert_eq!(p.gpu_pct, Some(0.0));
+        assert_eq!(p.power_w, Some(0.0));
+    }
+
+    /// Finite values far outside any real reading are pulled in, so a
+    /// sum across a list can't overflow to infinity; ordinary values,
+    /// negative ones included, pass through untouched.
+    #[test]
+    fn finite_numbers_keep_their_value_within_the_magnitude_cap() {
+        let mut snap = snap_at(1);
+        snap.disk_io.read_rate = f64::MAX;
+        snap.disk_io.write_rate = 123_456_789.25;
+        snap.cpu.usage_pct = f32::MAX;
+        snap.cpu.load_1 = -0.5;
+        make_finite(&mut snap);
+        assert_eq!(snap.disk_io.read_rate, MAX_MAGNITUDE);
+        assert_eq!(snap.disk_io.write_rate, 123_456_789.25);
+        assert_eq!(snap.cpu.usage_pct, MAX_MAGNITUDE as f32);
+        assert_eq!(snap.cpu.load_1, -0.5);
+    }
+
+    #[test]
+    fn process_state_is_scrubbed_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.swr");
+        let mut snap = snap_at(1);
+        snap.procs = ['R', '\u{1b}', '\u{9b}', '\u{202e}']
+            .into_iter()
+            .zip(1..)
+            .map(|(state, pid)| ProcTick {
+                state,
+                ..proc(pid, "p", 0.0)
+            })
+            .collect();
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&snap).unwrap();
+        }
+        let states: Vec<char> = read(&path).unwrap()[0]
+            .procs
+            .iter()
+            .map(|p| p.state)
+            .collect();
+        assert_eq!(states, vec!['R', '·', '·', '·']);
     }
 
     // ── run_ring ─────────────────────────────────────────────────────

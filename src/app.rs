@@ -1,13 +1,10 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::Terminal;
@@ -25,6 +22,7 @@ use crate::insights::{self, Insight};
 use crate::tabs;
 use crate::ui::chrome;
 use crate::ui::graph::GraphStyle;
+use crate::ui::tty;
 
 pub struct Options {
     pub start_tab: Option<String>,
@@ -468,6 +466,9 @@ pub enum LiveState {
     /// Replay mode — `--replay path.swr` was passed. No live data,
     /// the scrubber walks recorded snapshots.
     Replay,
+    /// The collector thread has ended, so what is on screen is the last
+    /// sample it took and no newer one is coming.
+    Stalled,
 }
 
 /// Which of the top-level views is rendering.
@@ -608,6 +609,10 @@ pub struct App {
     /// True when the app was launched with --replay; suppresses live
     /// collection and changes the LiveState badge.
     pub replay_mode: bool,
+
+    /// True once the collector thread has ended while the session is still
+    /// up. The data on screen stops being live from then on.
+    pub collector_stalled: bool,
 }
 
 impl App {
@@ -630,6 +635,9 @@ impl App {
     pub fn live_state(&self) -> LiveState {
         if self.replay_mode {
             return LiveState::Replay;
+        }
+        if self.collector_stalled {
+            return LiveState::Stalled;
         }
         if self.scrub_offset > 0 {
             LiveState::Scrub
@@ -679,6 +687,7 @@ impl App {
             filter_active: None,
             recorder: None,
             replay_mode: false,
+            collector_stalled: false,
         }
     }
 
@@ -1323,22 +1332,48 @@ pub fn run(opts: Options) -> Result<()> {
         Some(CollectorHandle::spawn(app.user_config.tick_ms))
     };
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut term = Terminal::new(backend)?;
+    // The hook and the guard hand the terminal back on a panic and on every
+    // return below; the signal watch turns SIGTERM, SIGINT and SIGHUP into a
+    // stop request the loop answers the same way `q` is answered.
+    tty::install_panic_hook();
+    tty::watch_stop_signals();
+    let _tty = tty::enter()?;
+    // Never dropped: `Terminal`'s drop shows the cursor again, as
+    // `tty::restore` already has, and panics in `eprintln!` if that write
+    // fails, as every write does once the terminal has hung up.
+    let mut term = std::mem::ManuallyDrop::new(Terminal::new(CrosstermBackend::new(io::stdout()))?);
+
+    // Keys and resizes are read on a thread of their own. Once the terminal
+    // has hung up, crossterm's reader retries its read without end, and a
+    // loop calling it could never answer the SIGHUP that came with it.
+    let (event_tx, events) = mpsc::channel::<io::Result<Event>>();
+    std::thread::Builder::new()
+        .name("syswatch-input".into())
+        .spawn(move || loop {
+            let event = event::read();
+            let failed = event.is_err();
+            if event_tx.send(event).is_err() || failed {
+                return;
+            }
+        })
+        .context("starting the input thread")?;
 
     // The collector thread owns sampling. This loop drains its channel,
     // handles input, and redraws only when something changed: a new
     // snapshot, a key, a resize, or a footer flash expiring. It wakes
-    // every POLL_SLICE because crossterm's poll is only woken by the
-    // terminal, not by the channel; the wake itself costs a `try_recv`
-    // and two atomic stores, not a frame.
+    // every POLL_SLICE because the wait for input is not woken by the
+    // collector's channel or a stop signal; the wake itself costs a
+    // `try_recv` and a few atomic loads and stores, not a frame.
     const POLL_SLICE: Duration = Duration::from_millis(50);
     let mut needs_draw = true;
 
     let res = loop {
+        if tty::stop_requested() {
+            break Ok::<(), anyhow::Error>(());
+        }
+        #[cfg(debug_assertions)]
+        tty::debug_panic_point("ui");
+
         if let Some(c) = collector.as_ref() {
             // The settings popup edits tick_ms live and `p` toggles pause;
             // both are cheap to forward every iteration. The clamp
@@ -1371,6 +1406,13 @@ pub fn run(opts: Options) -> Result<()> {
                 app.snap = Some(s);
                 needs_draw = true;
             }
+
+            // Checked after the drain, so the thread's last sample is on
+            // screen before the badge says there will be no more.
+            if !app.collector_stalled && c.stopped() {
+                app.collector_stalled = true;
+                needs_draw = true;
+            }
             // Replay mode: nothing to sample, the History ring is
             // pre-populated and the scrubber drives displayed_snap.
         }
@@ -1390,28 +1432,50 @@ pub fn run(opts: Options) -> Result<()> {
                 app.last_area = Rect::new(0, 0, size.width, size.height);
             }
             if let Some(snap) = app.displayed_snap() {
-                term.draw(|f| draw(f, &app, snap))?;
+                if let Err(e) = term.draw(|f| draw(f, &app, snap)) {
+                    break Err(e.into());
+                }
             }
             needs_draw = false;
         }
 
-        if event::poll(POLL_SLICE)? {
-            match event::read()? {
-                Event::Key(k) => {
-                    if app.handle_key(k) {
-                        break Ok::<(), anyhow::Error>(());
-                    }
-                    needs_draw = true;
+        match events.recv_timeout(POLL_SLICE) {
+            Ok(Ok(Event::Key(k))) => {
+                if app.handle_key(k) {
+                    break Ok(());
                 }
-                Event::Resize(_, _) => needs_draw = true,
-                _ => {}
+                needs_draw = true;
+            }
+            Ok(Ok(Event::Resize(_, _))) => needs_draw = true,
+            Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Err(e)) => break Err(e.into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(anyhow::anyhow!("the input thread ended"));
             }
         }
     };
 
-    disable_raw_mode()?;
-    execute!(term.backend_mut(), LeaveAlternateScreen)?;
+    tty::restore();
+    // A hangup fails the frame's write or the key read, and its SIGHUP is
+    // seen a moment before or after. That signal is why the call failed, so
+    // the session ends the way any stop signal ends it.
+    let res = match res {
+        Err(_) if tty::stop_requested_within(Duration::from_millis(500)) => Ok(()),
+        res => res,
+    };
+    // A background thread that dies can end the session with no more than
+    // "the input thread ended"; its panic is what the user needs to see.
+    let res = match (res, tty::background_panic()) {
+        (Err(e), Some(panic)) => Err(e.context(panic)),
+        (res, _) => res,
+    };
     res?;
+    if app.collector_stalled {
+        anyhow::bail!(
+            "live data stopped during the session: {}",
+            tty::background_panic().unwrap_or("the collector thread ended")
+        );
+    }
     Ok(())
 }
 

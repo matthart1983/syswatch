@@ -5,6 +5,7 @@ mod app;
 mod atomic_file;
 mod collect;
 mod config;
+mod display_path;
 mod insights;
 mod owner_only;
 mod recording;
@@ -103,7 +104,7 @@ struct Cli {
     /// Record continuously in the background, no TUI: sample on --tick
     /// (or the saved config's tick), write into rotating chunk files
     /// under the data directory, and prune chunks older than --keep as
-    /// new ones start. Runs until interrupted (Ctrl-C, SIGTERM or
+    /// new ones start. --max-size also limits the space they take. Runs until interrupted (Ctrl-C, SIGTERM or
     /// SIGHUP), which flushes the current chunk before exiting. Requires
     /// --keep. Chunks hold every visible process's full command line,
     /// including any password passed as an argument, and only your user can
@@ -116,6 +117,15 @@ struct Cli {
     /// "7d", "90m". Meaningless without --record.
     #[arg(long, value_name = "DURATION", value_parser = recording::parse_retention, requires = "record")]
     keep: Option<std::time::Duration>,
+
+    /// Most disk space an unattended --record run uses for its chunks.
+    /// A number plus an optional unit in powers of 1024: K, M, G or T,
+    /// e.g. "500M", "2G"; no unit means bytes. Over the limit, the
+    /// oldest chunks go first, even ones --keep would still retain. The
+    /// chunk being written is never removed; it is closed early at half
+    /// the limit so the total stays within it. Default: no size limit.
+    #[arg(long, value_name = "SIZE", value_parser = recording::parse_size, requires = "record")]
+    max_size: Option<u64>,
 }
 
 /// Restore Unix's traditional "die silently" SIGPIPE behavior. Rust's
@@ -226,12 +236,23 @@ fn main() -> Result<()> {
             ignore_signals(&inherited);
         }
 
+        let size_note = cli
+            .max_size
+            .map(|max| format!(", at most {max} bytes"))
+            .unwrap_or_default();
         eprintln!(
-            "syswatch: recording to {} (keeping {:?}, Ctrl-C to stop)",
-            ring_dir.display(),
+            "syswatch: recording to {} (keeping {:?}{size_note}, Ctrl-C to stop)",
+            display_path::display_path(&ring_dir),
             keep
         );
-        return recording::run_ring(&ring_dir, keep, recording::RING_CHUNK_DURATION, tick, &stop);
+        return recording::run_ring(
+            &ring_dir,
+            keep,
+            cli.max_size,
+            recording::RING_CHUNK_DURATION,
+            tick,
+            &stop,
+        );
     }
 
     // Apply theme before any rendering so the first frame uses it.
@@ -246,19 +267,13 @@ fn main() -> Result<()> {
     // whole file here just to hand it off. Default-tab override goes
     // to Timeline since that's where scrubbing lives.
     let replay = if let Some(path) = cli.replay {
+        let shown = display_path::display_path(&path);
         let total = recording::count(&path)
-            .map_err(|e| anyhow::anyhow!("could not read recording {}: {}", path.display(), e))?;
+            .map_err(|e| anyhow::anyhow!("could not read recording {}: {}", shown, e))?;
         if total == 0 {
-            return Err(anyhow::anyhow!(
-                "recording {} contains no snapshots",
-                path.display()
-            ));
+            return Err(anyhow::anyhow!("recording {} contains no snapshots", shown));
         }
-        eprintln!(
-            "syswatch: replaying {} snapshots from {}",
-            total,
-            path.display()
-        );
+        eprintln!("syswatch: replaying {} snapshots from {}", total, shown);
         Some(app::ReplaySource { path, total })
     } else {
         None

@@ -7,11 +7,15 @@ pub struct Ring<T> {
     inner: VecDeque<T>,
 }
 
+/// Slots reserved when a ring is created. A longer ring grows as samples
+/// arrive, so a replay-sized `cap` costs memory only once it is filled.
+const PREALLOC: usize = 64;
+
 impl<T: Clone> Ring<T> {
     pub fn new(cap: usize) -> Self {
         Self {
             cap,
-            inner: VecDeque::with_capacity(cap),
+            inner: VecDeque::with_capacity(cap.min(PREALLOC)),
         }
     }
     pub fn push(&mut self, v: T) {
@@ -59,6 +63,19 @@ mod tests {
         assert_eq!(r.len(), 0);
         assert_eq!(r.last(), None);
         assert_eq!(r.nth_back(0), None);
+    }
+
+    /// A ring sized for a long replay reserves a few slots, then grows
+    /// with its contents up to `cap`.
+    #[test]
+    fn a_large_cap_reserves_nothing_until_filled() {
+        let mut r: Ring<u64> = Ring::new(usize::MAX / 16);
+        assert!(r.inner.capacity() <= 2 * PREALLOC);
+        for v in 0..1000 {
+            r.push(v);
+        }
+        assert_eq!(r.len(), 1000);
+        assert_eq!(r.nth_back(999), Some(&0));
     }
 
     #[test]

@@ -80,6 +80,7 @@ pub fn draw_header(
         LiveState::Paused => ("PAUSE", p::status_warn()),
         LiveState::Scrub => ("SCRUB", p::status_info()),
         LiveState::Replay => ("REPLAY", p::tx_rate()),
+        LiveState::Stalled => ("STALLED", p::status_error()),
     };
     let ts: chrono::DateTime<chrono::Local> = snap.t.into();
     // Right side is built as multiple spans so REC (when active) can

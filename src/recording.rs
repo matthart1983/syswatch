@@ -54,6 +54,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -85,6 +86,35 @@ pub const FORMAT_VERSION: u16 = 3;
 /// `ProcVolatile` for the long tail of near-idle processes).
 const BLOCK_TICKS: usize = 60;
 const ZSTD_LEVEL: i32 = 3;
+
+/// Longest command line a recording stores, in bytes, marker included.
+/// A recorder keeps every identity it has written in memory for the
+/// life of the file, and a command line can run to megabytes, so
+/// without a cap both the file and the recorder grow with whatever
+/// argv the busiest process happens to carry. Applies to every
+/// recording, `R` sessions as well as `--record` chunks: they share
+/// this writer, and no view shows more than a screen's width of it.
+/// The live display reads the collector's snapshot, not this copy.
+const MAX_STORED_CMD_BYTES: usize = 4096;
+/// Ends a stored command line that was cut at the cap.
+const CMD_TRUNCATION_MARKER: &str = "…";
+
+/// `cmd` as a recording stores it: whole when it fits in
+/// [`MAX_STORED_CMD_BYTES`], otherwise cut on a char boundary with
+/// [`CMD_TRUNCATION_MARKER`] appended, the result still within the cap.
+fn stored_cmd(cmd: &str) -> String {
+    if cmd.len() <= MAX_STORED_CMD_BYTES {
+        return cmd.to_owned();
+    }
+    let mut end = MAX_STORED_CMD_BYTES - CMD_TRUNCATION_MARKER.len();
+    while !cmd.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + CMD_TRUNCATION_MARKER.len());
+    out.push_str(&cmd[..end]);
+    out.push_str(CMD_TRUNCATION_MARKER);
+    out
+}
 
 /// Local data dir for session files.
 pub fn dir() -> Option<PathBuf> {
@@ -121,7 +151,7 @@ impl ProcIdentity {
             ppid: p.ppid,
             user: p.user.clone(),
             name: p.name.clone(),
-            cmd: p.cmd.clone(),
+            cmd: stored_cmd(&p.cmd),
             start_time: p.start_time,
         }
     }
@@ -287,23 +317,42 @@ impl IdentityTracker {
     /// services delta with no prior list to fall back on) — a
     /// malformed record this tracker didn't itself produce, treated
     /// like any other corruption: stop here, keep what decoded so far.
-    fn decode(&mut self, tick: EncodedTick) -> Option<Snapshot> {
-        for identity in tick.new_procs {
+    ///
+    /// Everything the tick expands into is charged to `budget` before it
+    /// is copied: a row's identity strings and a reused services list
+    /// cost a few bytes on disk and their full size again in every tick
+    /// that refers to them.
+    fn decode(&mut self, tick: EncodedTick, budget: &mut Budget) -> Result<Snapshot, Stop> {
+        check_tick(&tick)?;
+        budget.charge(tick_bytes(&tick))?;
+        for mut identity in tick.new_procs {
+            budget
+                .charge(mem::size_of::<ProcIdentity>() as u64 + identity_text_bytes(&identity))?;
+            // A start time the views can't format is shown as unknown.
+            identity.start_time = identity.start_time.filter(|t| time_in_range(*t));
             self.known.insert(identity.pid, identity);
         }
         let services = match tick.services {
             Some(v) => {
+                budget.charge(services_bytes(&v))?;
                 self.last_services = Some(v.clone());
                 v
             }
-            None => self.last_services.clone()?,
+            None => {
+                let last = self.last_services.as_ref().ok_or(Stop::Tail)?;
+                budget.charge(services_bytes(last))?;
+                last.clone()
+            }
         };
-        let mut procs = Vec::with_capacity(tick.proc_volatile.len());
+        let rows = tick.proc_volatile.len();
+        budget.charge((rows as u64).saturating_mul(mem::size_of::<ProcTick>() as u64))?;
+        let mut procs = Vec::with_capacity(rows);
         for volatile in tick.proc_volatile {
-            let identity = self.known.get(&volatile.pid)?;
+            let identity = self.known.get(&volatile.pid).ok_or(Stop::Tail)?;
+            budget.charge(identity_text_bytes(identity))?;
             procs.push(volatile.into_proc(identity));
         }
-        Some(Snapshot {
+        Ok(Snapshot {
             t: tick.t,
             host: tick.host,
             cpu: tick.cpu,
@@ -367,6 +416,8 @@ pub struct Recorder {
     /// Length-prefixed postcard records for the block being built.
     pending: Vec<u8>,
     pending_ticks: usize,
+    /// Bytes handed to the file so far: the header plus every block.
+    written: u64,
     /// Number of snapshots successfully appended (for the footer flash
     /// and "stop" status line).
     pub count: u64,
@@ -385,18 +436,26 @@ impl Recorder {
             .open(&path)?;
         let mut writer = BufWriter::new(file);
         write_header(&mut writer)?;
+        let written = (MAGIC.len() + size_of::<u16>()) as u64;
         Ok(Self {
             path,
             writer,
             tracker: IdentityTracker::default(),
             pending: Vec::new(),
             pending_ticks: 0,
+            written,
             count: 0,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Size of the file so far, counting what is still in the write
+    /// buffer. It grows a block at a time, not with every tick.
+    fn bytes_written(&self) -> u64 {
+        self.written
     }
 
     /// Encode + buffer one snapshot, flushing a compressed block once
@@ -429,6 +488,7 @@ impl Recorder {
             .map_err(|_| anyhow!("compressed block too large for u32 length prefix"))?;
         self.writer.write_all(&len.to_le_bytes())?;
         self.writer.write_all(&compressed)?;
+        self.written += 4 + u64::from(len);
         self.pending.clear();
         self.pending_ticks = 0;
         Ok(())
@@ -446,6 +506,331 @@ impl Drop for Recorder {
     }
 }
 
+// ── Reader limits ───────────────────────────────────────────────────────
+//
+// A recording can come from anywhere, and every length in it is a claim.
+// The reader checks each one before acting on it, so the views behind it
+// can keep assuming a snapshot is the size and shape a collector produces.
+// For scale: a 60-tick block on a 235-process desktop is about 0.9 MiB
+// decompressed and about 7 MiB once decoded.
+
+/// Longest compressed block. Checked before any of it is read; real
+/// blocks are well under 1 MiB.
+const MAX_BLOCK_LEN: u64 = 64 << 20;
+/// Most a block may decompress to, about 280 times a typical block.
+const MAX_BLOCK_DECOMPRESSED: u64 = 256 << 20;
+/// Longest encoded tick. A tick is decoded in one piece before its
+/// lists can be counted, so this bounds that step. Real ticks are tens
+/// of KiB; a process table at the cap below is about 4 MiB.
+const MAX_RECORD_LEN: usize = 16 << 20;
+/// Most memory one block's snapshots may take once decoded, about 35
+/// times a typical block. Decompressed size doesn't bound this: identity
+/// strings and a reused services list are stored once and copied into
+/// every tick.
+const MAX_BLOCK_BYTES: u64 = 256 << 20;
+/// Most memory a whole recording may take once decoded. Replay keeps every
+/// snapshot, so this is its footprint: about five hours at a 1 s tick on
+/// that desktop. Smaller where the address space is.
+#[cfg(target_pointer_width = "64")]
+const MAX_SESSION_BYTES: u64 = 2 << 30;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_SESSION_BYTES: u64 = 512 << 20;
+/// Most ticks in one recording: 11 days at a 1 s tick. Replay keeps a
+/// slot per tick in a dozen series, whatever the ticks hold.
+const MAX_TICKS: usize = 1_000_000;
+
+/// Per-tick list lengths, each several times the largest machine we
+/// know of. Replay keeps a series per core and per GPU.
+const MAX_CORES: usize = 4096;
+/// The GPU tab lays out a card per GPU, and the layout solver's cost
+/// grows roughly with the cube of the card count: 64 cards take about a
+/// tenth of a second, 400 take most of a minute.
+const MAX_GPUS: usize = 64;
+const MAX_DISKS: usize = 4096;
+const MAX_INTERFACES: usize = 4096;
+const MAX_PROCS: usize = 65_536;
+const MAX_SERVICES: usize = 16_384;
+/// Thermal zones and fans, each.
+const MAX_SENSORS: usize = 1024;
+
+/// 9999-12-31T23:59:59Z in seconds since the epoch. Later times are
+/// outside what chrono can convert or the views can format.
+const MAX_TIME_SECS: u64 = 253_402_300_799;
+/// Largest magnitude kept for a rate or percentage, so that sums over
+/// the longest list stay finite. Real values are many orders below it.
+const MAX_MAGNITUDE: f64 = 1e15;
+
+/// The size limits a reader applies. Separate from the constants so
+/// tests can exercise each one without building gigabyte inputs.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    block_len: u64,
+    block_decompressed: u64,
+    record_len: usize,
+    block_bytes: u64,
+    session_bytes: u64,
+    ticks: usize,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        block_len: MAX_BLOCK_LEN,
+        block_decompressed: MAX_BLOCK_DECOMPRESSED,
+        record_len: MAX_RECORD_LEN,
+        block_bytes: MAX_BLOCK_BYTES,
+        session_bytes: MAX_SESSION_BYTES,
+        ticks: MAX_TICKS,
+    };
+}
+
+/// Why the reader stopped before the end of the file.
+#[derive(Debug)]
+enum Stop {
+    /// A cut-off or undecodable tail: keep what was read, report nothing.
+    Tail,
+    /// A limit or range check failed: the file is refused, with this reason.
+    Limit(String),
+}
+
+fn over(what: &str, got: u64, limit: u64) -> Stop {
+    Stop::Limit(format!("{what} is {got}, over the limit of {limit}"))
+}
+
+/// Running total of decoded bytes, for the current block and the file.
+#[derive(Debug)]
+struct Budget {
+    block: u64,
+    session: u64,
+    block_limit: u64,
+    session_limit: u64,
+}
+
+impl Budget {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            block: 0,
+            session: 0,
+            block_limit: limits.block_bytes,
+            session_limit: limits.session_bytes,
+        }
+    }
+
+    fn start_block(&mut self) {
+        self.block = 0;
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), Stop> {
+        self.block = self.block.saturating_add(bytes);
+        self.session = self.session.saturating_add(bytes);
+        if self.block > self.block_limit {
+            return Err(over(
+                "decoded size of one block in bytes",
+                self.block,
+                self.block_limit,
+            ));
+        }
+        if self.session > self.session_limit {
+            return Err(over(
+                "decoded size of the recording in bytes",
+                self.session,
+                self.session_limit,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn identity_text_bytes(p: &ProcIdentity) -> u64 {
+    (p.user.len() + p.name.len() + p.cmd.len()) as u64
+}
+
+fn services_bytes(services: &[ServiceTick]) -> u64 {
+    services
+        .iter()
+        .map(|s| (mem::size_of::<ServiceTick>() + s.name.len() + s.detail.len()) as u64)
+        .sum()
+}
+
+/// What a tick costs replay outside its process table and services list:
+/// the snapshot itself, a sample in each history series, and its lists.
+/// An estimate, rounded up.
+fn tick_bytes(tick: &EncodedTick) -> u64 {
+    let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    // The session ring's slot (with growth slack) and the scalar series.
+    let mut n = 2 * mem::size_of::<Snapshot>() + 256;
+    n += tick.host.hostname.len() + tick.host.os.len() + tick.host.cpu_model.len();
+    // One f32 in the snapshot, one in that core's series.
+    n += tick.cpu.per_core.len() * 12;
+    for d in &tick.disks {
+        n += mem::size_of::<DiskUsageTick>() + d.mount_point.len() + d.device.len();
+        n += d.fs_type.len();
+    }
+    for i in &tick.net {
+        n += mem::size_of::<InterfaceTick>() + i.name.len();
+    }
+    for g in &tick.gpus {
+        // Replay also keeps two series per GPU name.
+        n += mem::size_of::<GpuTick>() + 3 * g.name.len() + 768;
+        n += g.vendor.len() + opt(&g.driver) + opt(&g.live_data_hint);
+    }
+    for z in &tick.power.thermal_zones {
+        n += mem::size_of::<crate::collect::model::ThermalZone>() + z.name.len();
+    }
+    for f in &tick.power.fans {
+        n += mem::size_of::<crate::collect::model::FanTick>() + f.name.len();
+    }
+    n += opt(&tick.power.live_data_hint);
+    n as u64
+}
+
+fn time_in_range(t: SystemTime) -> bool {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|d| d.as_secs() <= MAX_TIME_SECS)
+}
+
+/// List lengths and the timestamp, checked before the tick is expanded.
+fn check_tick(tick: &EncodedTick) -> Result<(), Stop> {
+    let lists = [
+        ("CPU cores", tick.cpu.per_core.len(), MAX_CORES),
+        ("GPUs", tick.gpus.len(), MAX_GPUS),
+        ("filesystems", tick.disks.len(), MAX_DISKS),
+        ("network interfaces", tick.net.len(), MAX_INTERFACES),
+        ("processes", tick.proc_volatile.len(), MAX_PROCS),
+        ("new processes", tick.new_procs.len(), MAX_PROCS),
+        (
+            "services",
+            tick.services.as_ref().map_or(0, Vec::len),
+            MAX_SERVICES,
+        ),
+        ("thermal zones", tick.power.thermal_zones.len(), MAX_SENSORS),
+        ("fans", tick.power.fans.len(), MAX_SENSORS),
+    ];
+    for (what, len, limit) in lists {
+        if len > limit {
+            return Err(over(
+                &format!("number of {what} in one tick"),
+                len as u64,
+                limit as u64,
+            ));
+        }
+    }
+    if !time_in_range(tick.t) {
+        return Err(Stop::Limit(
+            "a tick's timestamp is outside the supported range (1970 to 9999)".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn finite32(v: &mut f32) {
+    *v = if v.is_finite() {
+        v.clamp(-(MAX_MAGNITUDE as f32), MAX_MAGNITUDE as f32)
+    } else {
+        0.0
+    };
+}
+
+fn finite64(v: &mut f64) {
+    *v = if v.is_finite() {
+        v.clamp(-MAX_MAGNITUDE, MAX_MAGNITUDE)
+    } else {
+        0.0
+    };
+}
+
+fn finite_opt32(v: &mut Option<f32>) {
+    if let Some(v) = v {
+        finite32(v);
+    }
+}
+
+fn finite_opt64(v: &mut Option<f64>) {
+    if let Some(v) = v {
+        finite64(v);
+    }
+}
+
+/// Replace every NaN or infinity in a decoded snapshot with 0. A
+/// collector never produces one, and the views sort, sum and scale these
+/// fields on that assumption.
+///
+/// When adding a float field to a model struct, add it here too.
+fn make_finite(snap: &mut Snapshot) {
+    let cpu = &mut snap.cpu;
+    for v in [
+        &mut cpu.load_1,
+        &mut cpu.load_5,
+        &mut cpu.load_15,
+        &mut cpu.usage_pct,
+    ] {
+        finite32(v);
+    }
+    cpu.per_core.iter_mut().for_each(finite32);
+    for d in &mut snap.disks {
+        finite32(&mut d.usage_pct);
+    }
+    finite64(&mut snap.disk_io.read_rate);
+    finite64(&mut snap.disk_io.write_rate);
+    for i in &mut snap.net {
+        finite64(&mut i.rx_rate);
+        finite64(&mut i.tx_rate);
+    }
+    for p in &mut snap.procs {
+        finite32(&mut p.cpu_pct);
+        finite64(&mut p.io_read_rate);
+        finite64(&mut p.io_write_rate);
+        finite_opt64(&mut p.net_rx_rate);
+        finite_opt64(&mut p.net_tx_rate);
+        finite_opt32(&mut p.gpu_pct);
+        finite_opt32(&mut p.power_w);
+    }
+    for g in &mut snap.gpus {
+        finite_opt32(&mut g.util_pct);
+        finite_opt32(&mut g.renderer_util_pct);
+        finite_opt32(&mut g.tiler_util_pct);
+        finite_opt32(&mut g.temp_c);
+        finite_opt32(&mut g.power_w);
+    }
+    if let Some(b) = &mut snap.power.battery {
+        finite32(&mut b.charge_pct);
+        finite_opt32(&mut b.health_pct);
+        finite_opt32(&mut b.temp_c);
+        finite_opt32(&mut b.voltage_v);
+    }
+    for z in &mut snap.power.thermal_zones {
+        finite32(&mut z.temp_c);
+    }
+    finite_opt32(&mut snap.power.system_power_w);
+    if let Some(p) = &mut snap.pressure {
+        for v in [
+            &mut p.cpu_some,
+            &mut p.mem_some,
+            &mut p.mem_full,
+            &mut p.io_some,
+            &mut p.io_full,
+        ] {
+            finite32(v);
+        }
+    }
+}
+
+/// Decompress one block, stopping once the output passes `limit` rather
+/// than after producing all of it.
+fn decompress(compressed: &[u8], limit: u64) -> Result<Vec<u8>, Stop> {
+    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|_| Stop::Tail)?;
+    let mut out = Vec::new();
+    decoder
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| Stop::Tail)?;
+    if out.len() as u64 > limit {
+        return Err(Stop::Limit(format!(
+            "a block decompresses to more than the limit of {limit} bytes"
+        )));
+    }
+    Ok(out)
+}
+
 // ── Reader ───────────────────────────────────────────────────────────────
 
 /// Streaming reader over a .swr file. Decompresses and decodes one
@@ -460,16 +845,25 @@ impl Drop for Recorder {
 /// just stops (`next()` returns `None`) at the first bad block or
 /// record rather than erroring, so a recording cut off by a crash
 /// still replays everything captured before that point.
+///
+/// A file that exceeds one of the reader limits above is different: it
+/// isn't a recording cut short, so iteration stops there too, but
+/// [`RecordingReader::finish`] then returns the reason and [`read`] and
+/// [`count`] fail with it.
 pub struct RecordingReader {
     reader: BufReader<File>,
     tracker: IdentityTracker,
     pending: VecDeque<Snapshot>,
     done: bool,
+    limits: Limits,
+    budget: Budget,
+    ticks: usize,
+    refused: Option<String>,
 }
 
 impl RecordingReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = crate::owner_only::open_regular(path)?;
         let mut reader = BufReader::new(file);
         read_header(&mut reader)?;
         Ok(Self {
@@ -477,66 +871,107 @@ impl RecordingReader {
             tracker: IdentityTracker::default(),
             pending: VecDeque::new(),
             done: false,
+            limits: Limits::DEFAULT,
+            budget: Budget::new(&Limits::DEFAULT),
+            ticks: 0,
+            refused: None,
         })
     }
 
-    /// Decompress and decode the next block, filling `pending`. Leaves
-    /// `pending` empty and sets `done` on EOF, a truncated block, or a
-    /// record that fails to decode — the tolerant-tail contract.
-    fn fill(&mut self) {
-        let mut block_len_buf = [0u8; 4];
-        match self.reader.read_exact(&mut block_len_buf) {
-            Ok(()) => {}
-            Err(_) => {
-                self.done = true;
-                return;
-            }
-        }
-        let block_len = u32::from_le_bytes(block_len_buf) as usize;
-        let mut compressed = vec![0u8; block_len];
-        if self.reader.read_exact(&mut compressed).is_err() {
-            self.done = true;
-            return;
-        }
-        let decompressed = match zstd::stream::decode_all(compressed.as_slice()) {
-            Ok(d) => d,
-            Err(_) => {
-                self.done = true;
-                return;
-            }
-        };
+    #[cfg(test)]
+    fn open_with(path: &Path, limits: Limits) -> Result<Self> {
+        let mut reader = Self::open(path)?;
+        reader.limits = limits;
+        reader.budget = Budget::new(&limits);
+        Ok(reader)
+    }
 
-        let mut pos = 0usize;
-        while pos + 4 <= decompressed.len() {
-            let len = u32::from_le_bytes(decompressed[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            if pos + len > decompressed.len() {
-                self.done = true;
-                return;
-            }
-            let record = &decompressed[pos..pos + len];
-            pos += len;
-            match postcard::from_bytes::<EncodedTick>(record) {
-                Ok(tick) => match self.tracker.decode(tick) {
-                    Some(mut s) => {
-                        // Scrub on read, not just on capture: a recording
-                        // can be handed over by someone else, and may
-                        // predate the scrubbing in `Collector::sample`
-                        // (issue #21).
-                        crate::collect::sanitize::scrub_snapshot(&mut s);
-                        self.pending.push_back(s);
-                    }
-                    None => {
-                        self.done = true;
-                        return;
-                    }
-                },
-                Err(_) => {
-                    self.done = true;
-                    return;
-                }
+    /// Call once iteration has ended. `Ok` if the reader reached the end
+    /// of the file or a cut-off tail; an error naming the limit if it
+    /// refused the rest of the file.
+    pub fn finish(self) -> Result<()> {
+        match self.refused {
+            Some(reason) => Err(anyhow!(reason)),
+            None => Ok(()),
+        }
+    }
+
+    /// Decompress and decode the next block, filling `pending`. Sets
+    /// `done` on EOF, a truncated block, or a record that fails to
+    /// decode — the tolerant-tail contract — and on a failed limit
+    /// check, which it also records for [`Self::finish`].
+    fn fill(&mut self) {
+        if let Err(stop) = self.read_block() {
+            self.done = true;
+            if let Stop::Limit(reason) = stop {
+                self.refused = Some(reason);
             }
         }
+    }
+
+    fn read_block(&mut self) -> Result<(), Stop> {
+        let mut block_len_buf = [0u8; 4];
+        self.reader
+            .read_exact(&mut block_len_buf)
+            .map_err(|_| Stop::Tail)?;
+        let block_len = u64::from(u32::from_le_bytes(block_len_buf));
+        if block_len > self.limits.block_len {
+            return Err(over(
+                "length of a compressed block in bytes",
+                block_len,
+                self.limits.block_len,
+            ));
+        }
+        // Grows as bytes arrive, so a length the file doesn't back up
+        // costs nothing.
+        let mut compressed = Vec::new();
+        (&mut self.reader)
+            .take(block_len)
+            .read_to_end(&mut compressed)
+            .map_err(|_| Stop::Tail)?;
+        if compressed.len() as u64 != block_len {
+            return Err(Stop::Tail);
+        }
+        let decompressed = decompress(&compressed, self.limits.block_decompressed)?;
+        drop(compressed);
+        self.budget.start_block();
+
+        // Checked throughout: a record length is a u32, and on a 32-bit
+        // target `pos + len` can pass `usize::MAX`.
+        let mut pos = 0usize;
+        while let Some(head) = pos
+            .checked_add(4)
+            .and_then(|body| decompressed.get(pos..body))
+        {
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            if len > self.limits.record_len {
+                return Err(over(
+                    "length of an encoded tick in bytes",
+                    len as u64,
+                    self.limits.record_len as u64,
+                ));
+            }
+            let body = pos + 4;
+            let end = body.checked_add(len).ok_or(Stop::Tail)?;
+            let record = decompressed.get(body..end).ok_or(Stop::Tail)?;
+            pos = end;
+            let tick = postcard::from_bytes::<EncodedTick>(record).map_err(|_| Stop::Tail)?;
+            if self.ticks >= self.limits.ticks {
+                return Err(Stop::Limit(format!(
+                    "more than {} ticks in one recording",
+                    self.limits.ticks
+                )));
+            }
+            let mut s = self.tracker.decode(tick, &mut self.budget)?;
+            // Scrub on read, not just on capture: a recording can be
+            // handed over by someone else, and may predate the scrubbing
+            // in `Collector::sample` (issue #21).
+            crate::collect::sanitize::scrub_snapshot(&mut s);
+            make_finite(&mut s);
+            self.ticks += 1;
+            self.pending.push_back(s);
+        }
+        Ok(())
     }
 }
 
@@ -563,7 +998,10 @@ impl Iterator for RecordingReader {
 /// the simplest way to assert on what got written.
 #[allow(dead_code)]
 pub fn read(path: &Path) -> Result<Vec<Snapshot>> {
-    Ok(RecordingReader::open(path)?.collect())
+    let mut reader = RecordingReader::open(path)?;
+    let snaps = reader.by_ref().collect();
+    reader.finish()?;
+    Ok(snaps)
 }
 
 /// Count the ticks in a .swr file without holding them all in memory
@@ -577,7 +1015,34 @@ pub fn read(path: &Path) -> Result<Vec<Snapshot>> {
 /// (v3's whole point), so it's cheap next to holding two full copies
 /// of a long recording in memory.
 pub fn count(path: &Path) -> Result<usize> {
-    Ok(RecordingReader::open(path)?.count())
+    let mut reader = RecordingReader::open(path)?;
+    let ticks = reader.by_ref().count();
+    reader.finish()?;
+    Ok(ticks)
+}
+
+/// The first and last ticks of a .swr file and how many it holds, read
+/// in one pass that keeps at most two decoded ticks at a time. `None`
+/// for a file with no ticks. `diff` compares only these two, so it has
+/// no need to hold the whole recording.
+pub fn read_ends(path: &Path) -> Result<Option<(Snapshot, Snapshot, usize)>> {
+    let mut reader = RecordingReader::open(path)?;
+    let mut first: Option<Snapshot> = None;
+    let mut last: Option<Snapshot> = None;
+    let mut ticks = 0usize;
+    for snap in reader.by_ref() {
+        ticks += 1;
+        if first.is_none() {
+            first = Some(snap);
+        } else {
+            last = Some(snap);
+        }
+    }
+    reader.finish()?;
+    Ok(first.map(|first| {
+        let last = last.unwrap_or_else(|| first.clone());
+        (first, last, ticks)
+    }))
 }
 
 // ── Unattended recording (`syswatch --record --keep`) ──────────────────
@@ -642,47 +1107,166 @@ pub fn parse_retention(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-/// Remove chunk files in `ring_dir` whose mtime is older than `keep`.
-/// A chunk's mtime is its last-written time -- roughly when its
-/// newest data was captured, since nothing appends to a chunk again
-/// once it's rotated out. The single most recent chunk is never
-/// removed even if it's individually older than `keep`, so a
-/// recorder that's been paused or a `--keep` shorter than one chunk
-/// can't prune away the only file that exists. Returns the number of
-/// files removed.
-fn prune_chunks(ring_dir: &Path, keep: Duration) -> Result<usize> {
-    let mut entries: Vec<(PathBuf, SystemTime)> = fs::read_dir(ring_dir)
-        .context("listing ring directory")?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "swr"))
-        .filter_map(|e| {
-            e.metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| (e.path(), t))
-        })
-        .collect();
-    entries.sort_by_key(|(_, t)| *t);
+/// Parse a size like `"500M"`, `"2G"`, `"64K"` or a plain byte count.
+/// Units are powers of 1024 and case doesn't matter; `K`, `KB` and
+/// `KiB` all mean the same.
+pub fn parse_size(s: &str) -> Result<u64> {
+    const EXPECTED: &str = "expected a number, optionally followed by K/M/G/T, e.g. '500M'";
+    let t = s.trim();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(digits);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| anyhow!("invalid size '{s}' -- {EXPECTED}"))?;
+    let unit = unit.trim_start().to_ascii_lowercase();
+    let shift = match unit.as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return Err(anyhow!("invalid size unit '{unit}' in '{s}' -- {EXPECTED}")),
+    };
+    let bytes = n
+        .checked_mul(1 << shift)
+        .ok_or_else(|| anyhow!("size '{s}' is too large"))?;
+    if bytes == 0 {
+        return Err(anyhow!("size must be greater than zero"));
+    }
+    Ok(bytes)
+}
+
+/// Whether `name` is one this recorder gives its chunks
+/// ([`fresh_chunk_path`]): `chunk-*.swr`.
+fn is_chunk_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with("chunk-") && n.ends_with(".swr"))
+}
+
+/// One of the recorder's chunk files, as [`list_chunks`] found it.
+struct Chunk {
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+}
+
+/// The recorder's own chunk files in `ring_dir`, oldest first by
+/// mtime. Only regular files named like a chunk count. The type comes
+/// from `symlink_metadata`, so a link or a directory with a chunk's
+/// name is left out, as is any other file someone keeps there.
+fn list_chunks(ring_dir: &Path) -> std::io::Result<Vec<Chunk>> {
+    let mut chunks = Vec::new();
+    for entry in fs::read_dir(ring_dir)?.filter_map(|e| e.ok()) {
+        if !is_chunk_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified() {
+            let len = meta.len();
+            chunks.push(Chunk { path, mtime, len });
+        }
+    }
+    chunks.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+    Ok(chunks)
+}
+
+/// Remove chunk files in `ring_dir` that the limits no longer allow:
+/// first those whose mtime is older than `keep`, then, if what is left
+/// adds up to more than `max_size` bytes, the oldest of the rest until
+/// it fits. A chunk's mtime is its last-written time -- roughly when
+/// its newest data was captured, since nothing appends to a chunk
+/// again once it's rotated out.
+///
+/// `current`, the chunk being written, is never removed, whatever its
+/// age or size: a recorder that's been paused, a `--keep` shorter than
+/// one chunk or a `--max-size` smaller than one can't prune away the
+/// file in use. Its size still counts toward the total. Only what
+/// [`list_chunks`] returns is considered.
+///
+/// A chunk that can't be removed, or a directory that can't be listed,
+/// is reported on stderr and left for the next pass: a recorder meant
+/// to run for days doesn't end over a file it couldn't delete. Returns
+/// the number of files removed.
+fn prune_chunks(ring_dir: &Path, keep: Duration, max_size: Option<u64>, current: &Path) -> usize {
+    let chunks = match list_chunks(ring_dir) {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            eprintln!(
+                "syswatch: could not list {} to prune it: {e}",
+                ring_dir.display()
+            );
+            return 0;
+        }
+    };
 
     let cutoff = SystemTime::now()
         .checked_sub(keep)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let keepable = entries.len().saturating_sub(1);
+    let mut total: u64 = chunks.iter().map(|c| c.len).sum();
     let mut removed = 0;
-    for (path, mtime) in entries.into_iter().take(keepable) {
-        if mtime < cutoff {
-            fs::remove_file(&path)
-                .with_context(|| format!("removing expired chunk {}", path.display()))?;
-            removed += 1;
+    // Oldest first, so one pass serves both limits: by the time a chunk
+    // is judged on size, everything older is already gone or stuck.
+    for chunk in chunks.iter().filter(|c| c.path != current) {
+        let expired = chunk.mtime < cutoff;
+        let over = max_size.is_some_and(|max| total > max);
+        if !expired && !over {
+            continue;
+        }
+        match fs::remove_file(&chunk.path) {
+            Ok(()) => {
+                total -= chunk.len;
+                removed += 1;
+            }
+            Err(e) => eprintln!(
+                "syswatch: could not remove {} chunk {}: {e}",
+                if expired { "expired" } else { "oldest" },
+                chunk.path.display()
+            ),
         }
     }
-    Ok(removed)
+    removed
+}
+
+/// File in the ring that a running recorder holds a lock on.
+const RING_LOCK_NAME: &str = ".lock";
+
+/// Take the ring for this recorder, or fail if another one has it.
+/// Two recorders on one ring would each prune the other's chunks,
+/// the one being written included. The lock is an advisory one on
+/// [`RING_LOCK_NAME`], released when the returned file is dropped or
+/// the process ends, however it ends, so nothing stale is left to
+/// clear. Where the lock file can't be opened or the filesystem has
+/// no locks, recording goes ahead without one, as it always did.
+fn lock_ring(ring_dir: &Path) -> Result<Option<File>> {
+    let Ok(file) = crate::owner_only::file_options()
+        .create(true)
+        .open(ring_dir.join(RING_LOCK_NAME))
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(anyhow!(
+            "another syswatch --record is already recording to {}",
+            ring_dir.display()
+        )),
+        Err(fs::TryLockError::Error(_)) => Ok(None),
+    }
 }
 
 /// Run the unattended recorder: sample on `tick`, write into
 /// rotating chunk files under `ring_dir` (a new one every
 /// `chunk_duration`), and prune chunks older than `keep` each time a
-/// new one starts. Runs until `stop` is set to `true` -- the real
+/// new one starts. With a `max_size`, the ring is also pruned to that
+/// many bytes each time the current chunk grows by a block, and a
+/// chunk is closed early once it reaches half of it, so the limit
+/// still holds when an hour of data alone would pass it. Runs until `stop` is set to `true` -- the real
 /// entry point (`main.rs`) sets that from a SIGINT/SIGTERM/SIGHUP handler;
 /// tests set it directly, no signal handling involved.
 ///
@@ -693,6 +1277,7 @@ fn prune_chunks(ring_dir: &Path, keep: Duration) -> Result<usize> {
 pub fn run_ring(
     ring_dir: &Path,
     keep: Duration,
+    max_size: Option<u64>,
     chunk_duration: Duration,
     tick: Duration,
     stop: &std::sync::atomic::AtomicBool,
@@ -700,12 +1285,17 @@ pub fn run_ring(
     use std::sync::atomic::Ordering;
 
     crate::owner_only::create_dir_all(ring_dir).context("creating ring directory")?;
+    let _lock = lock_ring(ring_dir)?;
 
     let mut collector = crate::collect::Collector::new(tick.as_millis() as u64);
     let mut current: Option<Recorder> = None;
     let mut chunk_started = Instant::now();
     let mut chunk_seq: u64 = 0;
     let mut recorded = false;
+    // Size of the current chunk when the ring was last pruned, and
+    // whether that size calls for starting a new one.
+    let mut pruned_at: u64 = 0;
+    let mut chunk_full = false;
     // Poll `stop` at a finer grain than `tick` so a request to stop is
     // noticed promptly even at a slow (e.g. 5s) sample rate, without
     // busy-waiting between samples.
@@ -726,14 +1316,20 @@ pub fn run_ring(
                 continue;
             }
 
-            if current.is_none() || now.duration_since(chunk_started) >= chunk_duration {
+            if current.is_none()
+                || chunk_full
+                || now.duration_since(chunk_started) >= chunk_duration
+            {
                 // Dropping the old recorder (if any) flushes its final
                 // block before the new one is created.
                 current = None;
-                current = Some(Recorder::create(fresh_chunk_path(ring_dir, chunk_seq))?);
+                let rec = Recorder::create(fresh_chunk_path(ring_dir, chunk_seq))?;
                 chunk_seq += 1;
                 chunk_started = now;
-                prune_chunks(ring_dir, keep)?;
+                chunk_full = false;
+                pruned_at = rec.bytes_written();
+                prune_chunks(ring_dir, keep, max_size, rec.path());
+                current = Some(rec);
             }
 
             if chunk_seq == 1 && !recorded {
@@ -751,6 +1347,16 @@ pub fn run_ring(
                 if let Err(e) = rec.push(&snap) {
                     eprintln!("syswatch: recording write failed: {e}");
                 }
+                // The file only grows when a block is written out, so
+                // that is when the ring's total can pass the limit.
+                if let Some(max) = max_size {
+                    let written = rec.bytes_written();
+                    if written != pruned_at {
+                        pruned_at = written;
+                        prune_chunks(ring_dir, keep, max_size, rec.path());
+                        chunk_full = written >= max / 2;
+                    }
+                }
             }
             next_sample = now + tick;
         }
@@ -760,7 +1366,12 @@ pub fn run_ring(
     // Explicit drop (rather than relying on scope end) so the final
     // flush happens before `run_ring` returns, whether it's returning
     // Ok (stop was requested) or Err (a chunk-rotation failure).
-    drop(current);
+    let last = current.take().map(|rec| rec.path().to_path_buf());
+    // That flush wrote a last, partial block. Leave the ring within
+    // its size limit at rest too.
+    if let (Some(_), Some(last)) = (max_size, last) {
+        prune_chunks(ring_dir, keep, max_size, &last);
+    }
     result
 }
 
@@ -810,7 +1421,7 @@ mod tests {
             let (ring, stop) = (ring.clone(), stop.clone());
             std::thread::spawn(move || {
                 let hour = Duration::from_secs(3600);
-                run_ring(&ring, hour, hour, Duration::from_millis(100), &stop)
+                run_ring(&ring, hour, None, hour, Duration::from_millis(100), &stop)
             })
         };
         // Send loopback traffic until the first chunk appears, then a
@@ -821,7 +1432,7 @@ mod tests {
         let mut seen: Option<Instant> = None;
         while seen.is_none_or(|at| at.elapsed() < Duration::from_secs(2)) {
             assert!(Instant::now() < give_up, "no chunk appeared");
-            if seen.is_none() && fs::read_dir(&ring).unwrap().next().is_some() {
+            if seen.is_none() && !list_chunks(&ring).unwrap().is_empty() {
                 seen = Some(Instant::now());
             }
             socket.send_to(&[0; 1024], to).unwrap();
@@ -830,7 +1441,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         recorder.join().unwrap().unwrap();
 
-        let chunk = fs::read_dir(&ring).unwrap().next().unwrap().unwrap().path();
+        let chunk = list_chunks(&ring).unwrap().remove(0).path;
         let first = &read(&chunk).unwrap()[0];
         // A build sandbox, such as Nix's, can expose no interface
         // counters at all, which leaves no rate to check.
@@ -1135,6 +1746,66 @@ mod tests {
         assert!(parse_retention("0h").is_err()); // zero
     }
 
+    // ── stored_cmd ───────────────────────────────────────────────────
+
+    #[test]
+    fn stored_cmd_keeps_a_command_line_within_the_cap_as_is() {
+        assert_eq!(stored_cmd(""), "");
+        assert_eq!(stored_cmd("/usr/bin/top -d 1"), "/usr/bin/top -d 1");
+        let at_cap = "a".repeat(MAX_STORED_CMD_BYTES);
+        assert_eq!(stored_cmd(&at_cap), at_cap);
+    }
+
+    #[test]
+    fn stored_cmd_cuts_a_long_command_line_and_marks_it() {
+        let long = "a".repeat(MAX_STORED_CMD_BYTES + 1);
+        let stored = stored_cmd(&long);
+        assert_eq!(stored.len(), MAX_STORED_CMD_BYTES);
+        assert!(stored.ends_with(CMD_TRUNCATION_MARKER));
+        let kept = stored.strip_suffix(CMD_TRUNCATION_MARKER).unwrap();
+        assert!(long.starts_with(kept));
+    }
+
+    #[test]
+    fn stored_cmd_cuts_on_a_char_boundary() {
+        // Three-byte chars, shifted by 0, 1 and 2 bytes so the cut point
+        // lands on, one past and two past a boundary.
+        for pad in 0..3 {
+            let long = format!("{}{}", "a".repeat(pad), "語".repeat(MAX_STORED_CMD_BYTES));
+            let stored = stored_cmd(&long);
+            assert!(stored.len() <= MAX_STORED_CMD_BYTES);
+            assert!(stored.len() > MAX_STORED_CMD_BYTES - 3);
+            let kept = stored.strip_suffix(CMD_TRUNCATION_MARKER).unwrap();
+            assert!(long.starts_with(kept));
+            assert!(kept.ends_with('語'));
+        }
+    }
+
+    #[test]
+    fn a_long_command_line_is_recorded_cut_and_replays_that_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("longcmd.swr");
+        let mut long = proc(7, "long", 1.0);
+        long.cmd = format!("/usr/bin/long {}", "é".repeat(1 << 20));
+        let mut snap = snap_at(1);
+        snap.procs = vec![long.clone(), proc(8, "short", 2.0)];
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&snap).unwrap();
+            // Same pid, same command line: still one identity, not a
+            // new one each tick because the stored copy differs.
+            snap.t += Duration::from_secs(1);
+            rec.push(&snap).unwrap();
+            assert_eq!(rec.tracker.known[&7].cmd.len(), MAX_STORED_CMD_BYTES - 1);
+        }
+        assert!(fs::metadata(&path).unwrap().len() < 64 * 1024);
+        let back = read(&path).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].procs[0].cmd, stored_cmd(&long.cmd));
+        assert!(back[1].procs[0].cmd.ends_with(CMD_TRUNCATION_MARKER));
+        assert_eq!(back[0].procs[1].cmd, "/usr/bin/short");
+    }
+
     // ── prune_chunks ─────────────────────────────────────────────────
 
     fn touch_chunk(dir: &Path, name: &str, age: Duration) {
@@ -1154,7 +1825,8 @@ mod tests {
         // Not a .swr file -- must survive regardless of age.
         touch_chunk(dir.path(), "notes.txt", Duration::from_secs(3600 * 100));
 
-        let removed = prune_chunks(dir.path(), Duration::from_secs(3600 * 24)).unwrap();
+        let current = dir.path().join("chunk-new.swr");
+        let removed = prune_chunks(dir.path(), Duration::from_secs(3600 * 24), None, &current);
         assert_eq!(removed, 1);
         let remaining: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -1167,19 +1839,321 @@ mod tests {
     }
 
     #[test]
-    fn prune_chunks_never_removes_the_last_survivor() {
-        // A single ancient chunk -- e.g. a recorder that's been paused,
-        // or a --keep shorter than one chunk_duration -- must not be
-        // pruned away to zero files.
+    fn prune_chunks_never_removes_the_current_chunk() {
+        // The chunk being written, however old -- e.g. a recorder
+        // that's been paused, or a --keep shorter than one
+        // chunk_duration -- must not be pruned away.
         let dir = tempfile::tempdir().unwrap();
         touch_chunk(
             dir.path(),
             "chunk-only.swr",
             Duration::from_secs(3600 * 1000),
         );
-        let removed = prune_chunks(dir.path(), Duration::from_secs(1)).unwrap();
+        let current = dir.path().join("chunk-only.swr");
+        let removed = prune_chunks(dir.path(), Duration::from_secs(1), Some(1), &current);
         assert_eq!(removed, 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    fn sized_chunk(dir: &Path, name: &str, age: Duration, len: usize) {
+        touch_chunk(dir, name, age);
+        let path = dir.join(name);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, vec![0u8; len]).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn prune_chunks_removes_the_oldest_until_the_ring_fits_max_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        // Names sort the other way from ages: order comes from mtime.
+        sized_chunk(dir.path(), "chunk-d.swr", hour * 4, 100);
+        sized_chunk(dir.path(), "chunk-c.swr", hour * 3, 100);
+        sized_chunk(dir.path(), "chunk-b.swr", hour * 2, 100);
+        sized_chunk(dir.path(), "chunk-a.swr", hour, 100);
+        sized_chunk(dir.path(), "chunk-now.swr", Duration::ZERO, 50);
+        // A file that isn't a chunk doesn't count toward the total.
+        sized_chunk(dir.path(), "notes.swr", hour * 5, 10_000);
+        let current = dir.path().join("chunk-now.swr");
+        let keep = hour * 100;
+
+        // 450 bytes of chunks: within 450, nothing goes.
+        assert_eq!(prune_chunks(dir.path(), keep, Some(450), &current), 0);
+        // 449: the oldest alone brings it to 350.
+        assert_eq!(prune_chunks(dir.path(), keep, Some(449), &current), 1);
+        assert!(!dir.path().join("chunk-d.swr").exists());
+        // 200: two more go, leaving 100 + 50.
+        assert_eq!(prune_chunks(dir.path(), keep, Some(200), &current), 2);
+        assert_eq!(
+            names_in(dir.path()),
+            ["chunk-a.swr", "chunk-now.swr", "notes.swr"]
+        );
+        // No limit: size is ignored.
+        assert_eq!(prune_chunks(dir.path(), keep, None, &current), 0);
+    }
+
+    #[test]
+    fn prune_chunks_keeps_the_current_chunk_even_when_it_alone_exceeds_max_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        sized_chunk(dir.path(), "chunk-old.swr", hour, 100);
+        // The current chunk needn't be the newest by mtime.
+        sized_chunk(dir.path(), "chunk-current.swr", hour / 2, 1000);
+        sized_chunk(dir.path(), "chunk-other.swr", Duration::ZERO, 100);
+        let current = dir.path().join("chunk-current.swr");
+
+        assert_eq!(prune_chunks(dir.path(), hour * 100, Some(500), &current), 2);
+        assert_eq!(names_in(dir.path()), ["chunk-current.swr"]);
+    }
+
+    #[test]
+    fn prune_chunks_applies_age_and_size_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        sized_chunk(dir.path(), "chunk-1.swr", hour * 30, 100);
+        sized_chunk(dir.path(), "chunk-2.swr", hour * 3, 100);
+        sized_chunk(dir.path(), "chunk-3.swr", hour * 2, 100);
+        sized_chunk(dir.path(), "chunk-4.swr", Duration::ZERO, 100);
+        let current = dir.path().join("chunk-4.swr");
+
+        // chunk-1 is past --keep; chunk-2 goes to fit 250 bytes.
+        assert_eq!(prune_chunks(dir.path(), hour * 24, Some(250), &current), 2);
+        assert_eq!(names_in(dir.path()), ["chunk-3.swr", "chunk-4.swr"]);
+    }
+
+    #[test]
+    fn parse_size_accepts_byte_counts_and_binary_suffixes() {
+        assert_eq!(parse_size("1").unwrap(), 1);
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("64K").unwrap(), 64 << 10);
+        assert_eq!(parse_size("500M").unwrap(), 500 << 20);
+        assert_eq!(parse_size("2G").unwrap(), 2 << 30);
+        assert_eq!(parse_size("1T").unwrap(), 1 << 40);
+        assert_eq!(parse_size("2g").unwrap(), 2 << 30);
+        assert_eq!(parse_size("2GB").unwrap(), 2 << 30);
+        assert_eq!(parse_size("2GiB").unwrap(), 2 << 30);
+        assert_eq!(parse_size(" 10 MB ").unwrap(), 10 << 20);
+        assert_eq!(parse_size("512b").unwrap(), 512);
+        assert_eq!(parse_size("16777215T").unwrap(), 16_777_215 << 40);
+    }
+
+    #[test]
+    fn parse_size_rejects_what_is_not_a_size() {
+        for bad in [
+            "", " ", "M", "abc", "-1", "-5M", "+5M", "1.5G", "5X", "5MM", "5 M B", "0x10", "1e3",
+            "5M5", "٥M",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad:?} parsed");
+        }
+        assert!(parse_size("0").unwrap_err().to_string().contains("zero"));
+        assert!(parse_size("0G").unwrap_err().to_string().contains("zero"));
+        let huge = parse_size("16777216T").unwrap_err().to_string();
+        assert!(huge.contains("too large"), "{huge}");
+        let huge = parse_size("99999999999999999999").unwrap_err().to_string();
+        assert!(huge.contains("invalid size"), "{huge}");
+        let unit = parse_size("5X").unwrap_err().to_string();
+        assert!(unit.contains("unit 'x'") && unit.contains("500M"), "{unit}");
+    }
+
+    /// Fills each tick with processes whose command lines don't compress,
+    /// so a block is tens of KiB whatever machine the test runs on.
+    fn bulky_snap(secs: u64) -> Snapshot {
+        let mut snap = snap_at(secs);
+        let mut seed = secs.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        snap.procs = (0..8)
+            .map(|i| {
+                let mut p = proc(1000 + i, "bulky", 1.0);
+                p.start_time = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+                p.cmd = (0..2000)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        char::from(b'!' + (seed % 90) as u8)
+                    })
+                    .collect();
+                p
+            })
+            .collect();
+        snap
+    }
+
+    #[test]
+    fn recorder_counts_the_bytes_it_has_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counted.swr");
+        let mut rec = Recorder::create(path.clone()).unwrap();
+        assert_eq!(rec.bytes_written(), 6);
+        for i in 0..BLOCK_TICKS as u64 - 1 {
+            rec.push(&bulky_snap(i)).unwrap();
+        }
+        assert_eq!(rec.bytes_written(), 6, "nothing is written mid-block");
+        rec.push(&bulky_snap(99)).unwrap();
+        let one_block = rec.bytes_written();
+        assert!(one_block > 6);
+        rec.push(&bulky_snap(100)).unwrap();
+        drop(rec);
+        assert!(fs::metadata(&path).unwrap().len() > one_block);
+
+        let path = dir.path().join("whole-blocks.swr");
+        let mut rec = Recorder::create(path.clone()).unwrap();
+        for i in 0..2 * BLOCK_TICKS as u64 {
+            rec.push(&bulky_snap(i)).unwrap();
+        }
+        let counted = rec.bytes_written();
+        drop(rec);
+        assert_eq!(fs::metadata(&path).unwrap().len(), counted);
+    }
+
+    #[test]
+    fn prune_chunks_leaves_entries_that_are_not_its_own_chunk_files() {
+        let old = Duration::from_secs(3600 * 100);
+        let dir = tempfile::tempdir().unwrap();
+        touch_chunk(dir.path(), "chunk-old.swr", old);
+        touch_chunk(dir.path(), "chunk-new.swr", Duration::from_secs(60));
+        // Old enough to expire, but not files the recorder wrote.
+        touch_chunk(dir.path(), "notes.swr", old);
+        touch_chunk(dir.path(), "session-2026-01-01T00-00-00.swr", old);
+        touch_chunk(dir.path(), "chunk-notes.txt", old);
+        // A directory with a chunk's name, holding a file of its own.
+        for name in ["x.swr", "chunk-dir.swr"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            touch_chunk(&dir.path().join(name), "inner.txt", old);
+        }
+        // Links with a chunk's name, to a file outside the ring.
+        let outside = tempfile::tempdir().unwrap();
+        touch_chunk(outside.path(), "target.txt", old);
+        #[cfg(unix)]
+        for name in ["link.swr", "chunk-link.swr"] {
+            std::os::unix::fs::symlink(outside.path().join("target.txt"), dir.path().join(name))
+                .unwrap();
+        }
+
+        let current = dir.path().join("chunk-new.swr");
+        assert_eq!(
+            prune_chunks(dir.path(), Duration::from_secs(3600), Some(1), &current),
+            1
+        );
+
+        let mut remaining: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        let mut expected = vec![
+            "chunk-dir.swr",
+            "chunk-new.swr",
+            "chunk-notes.txt",
+            "notes.swr",
+            "session-2026-01-01T00-00-00.swr",
+            "x.swr",
+        ];
+        if cfg!(unix) {
+            expected.extend(["chunk-link.swr", "link.swr"]);
+        }
+        expected.sort();
+        assert_eq!(remaining, expected);
+        assert!(dir.path().join("x.swr/inner.txt").exists());
+        assert!(dir.path().join("chunk-dir.swr/inner.txt").exists());
+        assert!(outside.path().join("target.txt").exists());
+    }
+
+    #[test]
+    fn prune_chunks_reports_nothing_removed_for_a_ring_it_cannot_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        assert_eq!(
+            prune_chunks(
+                &gone,
+                Duration::from_secs(1),
+                Some(1),
+                &gone.join("chunk-a.swr")
+            ),
+            0
+        );
+    }
+
+    /// Removing a file needs write access to its directory, so a
+    /// read-only ring makes every removal fail. Each is skipped, and
+    /// the same chunks go once the directory is writable again.
+    #[cfg(unix)]
+    #[test]
+    fn prune_chunks_skips_a_chunk_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::owner_only::effective_uid() == 0 {
+            return; // root removes from a read-only directory anyway
+        }
+        let dir = tempfile::tempdir().unwrap();
+        touch_chunk(dir.path(), "chunk-a.swr", Duration::from_secs(3600 * 30));
+        touch_chunk(dir.path(), "chunk-b.swr", Duration::from_secs(3600 * 20));
+        touch_chunk(dir.path(), "chunk-c.swr", Duration::from_secs(60));
+        let keep = Duration::from_secs(3600);
+        let current = dir.path().join("chunk-c.swr");
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(prune_chunks(dir.path(), keep, None, &current), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(prune_chunks(dir.path(), keep, None, &current), 2);
+        assert!(dir.path().join("chunk-c.swr").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ring_recorder_keeps_recording_past_a_directory_named_like_a_chunk() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring_dir = dir.path().to_path_buf();
+        for name in ["dir.swr", "chunk-dir.swr"] {
+            fs::create_dir(ring_dir.join(name)).unwrap();
+            let handle = File::open(ring_dir.join(name)).unwrap();
+            handle
+                .set_modified(SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn({
+            let (ring_dir, stop) = (ring_dir.clone(), Arc::clone(&stop));
+            move || {
+                run_ring(
+                    &ring_dir,
+                    Duration::from_millis(100),
+                    None,
+                    Duration::from_millis(60),
+                    Duration::from_millis(20),
+                    &stop,
+                )
+            }
+        });
+        // Several rotations, each of which prunes.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < 4 {
+            assert!(Instant::now() < deadline, "the recorder stopped rotating");
+            assert!(!handle.is_finished(), "the recorder ended early");
+            seen.extend(list_chunks(&ring_dir).unwrap().into_iter().map(|c| c.path));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap().unwrap();
+        assert!(!list_chunks(&ring_dir).unwrap().is_empty());
+        assert!(ring_dir.join("dir.swr").is_dir());
+        assert!(ring_dir.join("chunk-dir.swr").is_dir());
     }
 
     /// A block holding a valid tick stream, but compressed in zstd's pre-1.0
@@ -1217,6 +2191,543 @@ mod tests {
         file.extend_from_slice(&frame);
         fs::write(&legacy, file).unwrap();
         assert!(read(&legacy).unwrap().is_empty());
+    }
+
+    // ── Reader limits ────────────────────────────────────────────────
+
+    const NO_LIMITS: Limits = Limits {
+        block_len: u64::MAX,
+        block_decompressed: u64::MAX,
+        record_len: usize::MAX,
+        block_bytes: u64::MAX,
+        session_bytes: u64::MAX,
+        ticks: usize::MAX,
+    };
+
+    fn tick_at(secs: u64) -> EncodedTick {
+        IdentityTracker::default().encode(&snap_at(secs))
+    }
+
+    /// Length-prefixed postcard records: one block's decompressed bytes.
+    fn records(ticks: &[EncodedTick]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for tick in ticks {
+            let bytes = postcard::to_allocvec(tick).unwrap();
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    /// A recording made of the given decompressed blocks.
+    fn write_blocks(path: &Path, blocks: &[Vec<u8>]) {
+        let mut file = Vec::new();
+        write_header(&mut file).unwrap();
+        for block in blocks {
+            let compressed = zstd::stream::encode_all(block.as_slice(), ZSTD_LEVEL).unwrap();
+            file.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            file.extend_from_slice(&compressed);
+        }
+        fs::write(path, file).unwrap();
+    }
+
+    fn write_ticks(path: &Path, ticks: &[EncodedTick]) {
+        write_blocks(path, &[records(ticks)]);
+    }
+
+    fn read_with(path: &Path, limits: Limits) -> Result<Vec<Snapshot>> {
+        let mut reader = RecordingReader::open_with(path, limits)?;
+        let snaps = reader.by_ref().collect();
+        reader.finish()?;
+        Ok(snaps)
+    }
+
+    fn refusal(result: Result<Vec<Snapshot>>) -> String {
+        format!("{:#}", result.expect_err("the file should be refused"))
+    }
+
+    #[test]
+    fn rejects_a_block_longer_than_the_limit_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for claimed in [MAX_BLOCK_LEN as u32 + 1, 1 << 31, u32::MAX] {
+            let path = dir.path().join(format!("{claimed}.swr"));
+            let mut file = Vec::new();
+            write_header(&mut file).unwrap();
+            file.extend_from_slice(&claimed.to_le_bytes());
+            file.extend_from_slice(&[0u8; 16]);
+            fs::write(&path, file).unwrap();
+            let why = refusal(read(&path));
+            assert!(why.contains("compressed block"), "{why}");
+            assert!(count(&path).is_err());
+        }
+    }
+
+    /// A length within the limit that the file doesn't back up is the
+    /// truncated-tail case, as before, and reserves no memory for it.
+    #[test]
+    fn a_block_length_at_the_limit_with_no_data_is_a_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.swr");
+        let mut file = Vec::new();
+        write_header(&mut file).unwrap();
+        file.extend_from_slice(&(MAX_BLOCK_LEN as u32).to_le_bytes());
+        file.extend_from_slice(&[0u8; 16]);
+        fs::write(&path, file).unwrap();
+        assert!(read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_length_limit_is_inclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.swr");
+        write_ticks(&path, &[tick_at(1), tick_at(2)]);
+        let block_len = fs::metadata(&path).unwrap().len() - 6 - 4;
+        let at = Limits {
+            block_len,
+            ..NO_LIMITS
+        };
+        assert_eq!(read_with(&path, at).unwrap().len(), 2);
+        let under = Limits {
+            block_len: block_len - 1,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, under)).contains("compressed block"));
+    }
+
+    #[test]
+    fn rejects_a_block_that_decompresses_past_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zeros.swr");
+        // A megabyte of zero-length records: a few dozen bytes on disk.
+        let block = vec![0u8; 1 << 20];
+        write_blocks(&path, std::slice::from_ref(&block));
+        assert!(fs::metadata(&path).unwrap().len() < 1024);
+        let at = Limits {
+            block_decompressed: block.len() as u64,
+            ..NO_LIMITS
+        };
+        // Zero-length records don't decode, so nothing comes back, but
+        // the block itself is within the limit.
+        assert!(read_with(&path, at).unwrap().is_empty());
+        let under = Limits {
+            block_decompressed: block.len() as u64 - 1,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, under)).contains("decompresses"));
+    }
+
+    #[test]
+    fn decompress_stops_at_the_limit() {
+        let compressed = zstd::stream::encode_all(&[7u8; 4096][..], ZSTD_LEVEL).unwrap();
+        assert_eq!(decompress(&compressed, 4096).unwrap(), vec![7u8; 4096]);
+        assert!(matches!(decompress(&compressed, 4095), Err(Stop::Limit(_))));
+        assert!(matches!(decompress(&[0xFF; 16], 4096), Err(Stop::Tail)));
+    }
+
+    #[test]
+    fn rejects_a_record_longer_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.swr");
+        let tick = tick_at(1);
+        let len = postcard::to_allocvec(&tick).unwrap().len();
+        write_ticks(&path, &[tick]);
+        let at = Limits {
+            record_len: len,
+            ..NO_LIMITS
+        };
+        assert_eq!(read_with(&path, at).unwrap().len(), 1);
+        let under = Limits {
+            record_len: len - 1,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, under)).contains("encoded tick"));
+    }
+
+    /// A record length that runs past the end of its block, including
+    /// one that would wrap `pos + len` on a 32-bit target, ends the
+    /// read quietly and keeps the ticks before it.
+    #[test]
+    fn a_record_length_past_the_end_of_its_block_keeps_earlier_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        for claimed in [1000u32, u32::MAX - 3, u32::MAX] {
+            let path = dir.path().join(format!("{claimed}.swr"));
+            let mut block = records(&[tick_at(1)]);
+            block.extend_from_slice(&claimed.to_le_bytes());
+            block.extend_from_slice(&[0u8; 8]);
+            write_blocks(&path, &[block]);
+            assert_eq!(read_with(&path, NO_LIMITS).unwrap().len(), 1);
+        }
+    }
+
+    /// One identity with a long command line, referred to by many rows:
+    /// small on disk and after decompression, large once every row has
+    /// its own copy.
+    fn tick_with_repeated_identity(cmd_len: usize, rows: usize) -> EncodedTick {
+        let p = proc(7, "worker", 1.0);
+        // Set on the identity itself: this is what a file can hold,
+        // whatever the recorder would have written.
+        let identity = ProcIdentity {
+            cmd: "x".repeat(cmd_len),
+            ..ProcIdentity::from_proc(&p)
+        };
+        let mut tick = tick_at(1);
+        tick.proc_volatile = vec![ProcVolatile::from_proc(&p); rows];
+        tick.new_procs = vec![identity];
+        tick
+    }
+
+    #[test]
+    fn identity_copies_count_against_the_block_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            block_bytes: 1 << 20,
+            ..NO_LIMITS
+        };
+
+        let few = dir.path().join("few.swr");
+        write_ticks(&few, &[tick_with_repeated_identity(64 << 10, 4)]);
+        let snaps = read_with(&few, limits).unwrap();
+        assert_eq!(snaps[0].procs.len(), 4);
+        assert_eq!(snaps[0].procs[3].cmd.len(), 64 << 10);
+
+        let many = dir.path().join("many.swr");
+        write_ticks(&many, &[tick_with_repeated_identity(64 << 10, 100)]);
+        assert!(fs::metadata(&many).unwrap().len() < 4096);
+        assert!(refusal(read_with(&many, limits)).contains("one block"));
+    }
+
+    #[test]
+    fn a_reused_services_list_counts_against_the_block_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            block_bytes: 1 << 20,
+            ..NO_LIMITS
+        };
+        let mut first = tick_at(1);
+        first.services = Some(vec![ServiceTick {
+            name: "unit".into(),
+            detail: "d".repeat(64 << 10),
+            ..Default::default()
+        }]);
+        let reuse = |n: u64| {
+            let mut ticks = vec![first.clone()];
+            ticks.extend((0..n).map(|i| EncodedTick {
+                services: None,
+                ..tick_at(2 + i)
+            }));
+            ticks
+        };
+
+        let few = dir.path().join("few.swr");
+        write_ticks(&few, &reuse(4));
+        let snaps = read_with(&few, limits).unwrap();
+        assert_eq!(snaps.len(), 5);
+        assert_eq!(snaps[4].services[0].detail.len(), 64 << 10);
+
+        let many = dir.path().join("many.swr");
+        write_ticks(&many, &reuse(100));
+        assert!(refusal(read_with(&many, limits)).contains("one block"));
+    }
+
+    /// Each block is within the block budget; the file as a whole isn't.
+    #[test]
+    fn the_session_budget_spans_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = records(&[tick_with_repeated_identity(64 << 10, 8)]);
+        let limits = Limits {
+            block_bytes: 1 << 20,
+            session_bytes: 2 << 20,
+            ..NO_LIMITS
+        };
+
+        let fits = dir.path().join("fits.swr");
+        write_blocks(&fits, &vec![block.clone(); 3]);
+        assert_eq!(read_with(&fits, limits).unwrap().len(), 3);
+
+        let over = dir.path().join("over.swr");
+        write_blocks(&over, &vec![block; 5]);
+        assert!(refusal(read_with(&over, limits)).contains("the recording"));
+    }
+
+    #[test]
+    fn rejects_more_ticks_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            ticks: 5,
+            ..NO_LIMITS
+        };
+        let ticks: Vec<EncodedTick> = (1..=6).map(tick_at).collect();
+
+        let at = dir.path().join("at.swr");
+        write_ticks(&at, &ticks[..5]);
+        assert_eq!(read_with(&at, limits).unwrap().len(), 5);
+
+        let over = dir.path().join("over.swr");
+        write_ticks(&over, &ticks);
+        assert!(refusal(read_with(&over, limits)).contains("more than 5 ticks"));
+    }
+
+    /// Ticks with nothing in them still cost replay a slot each, so the
+    /// tick count alone runs into the session budget.
+    #[test]
+    fn empty_ticks_count_against_the_session_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty-ticks.swr");
+        let ticks: Vec<EncodedTick> = (1..=100).map(tick_at).collect();
+        write_ticks(&path, &ticks);
+        let limits = Limits {
+            session_bytes: 50 * mem::size_of::<Snapshot>() as u64,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, limits)).contains("the recording"));
+        assert_eq!(read(&path).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn per_tick_list_lengths_are_capped() {
+        let cores = |n: usize| {
+            let mut tick = tick_at(1);
+            tick.cpu.per_core = vec![1.0; n];
+            tick
+        };
+        assert!(check_tick(&cores(MAX_CORES)).is_ok());
+        assert!(check_tick(&cores(MAX_CORES + 1)).is_err());
+
+        let mut tick = tick_at(1);
+        tick.gpus = vec![GpuTick::default(); MAX_GPUS];
+        assert!(check_tick(&tick).is_ok());
+        tick.gpus.push(GpuTick::default());
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.disks = vec![DiskUsageTick::default(); MAX_DISKS];
+        assert!(check_tick(&tick).is_ok());
+        tick.disks.push(DiskUsageTick::default());
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.net = vec![InterfaceTick::default(); MAX_INTERFACES];
+        assert!(check_tick(&tick).is_ok());
+        tick.net.push(InterfaceTick::default());
+        assert!(check_tick(&tick).is_err());
+
+        let row = ProcVolatile::from_proc(&proc(1, "a", 0.0));
+        let mut tick = tick_at(1);
+        tick.proc_volatile = vec![row.clone(); MAX_PROCS];
+        assert!(check_tick(&tick).is_ok());
+        tick.proc_volatile.push(row);
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.new_procs = vec![ProcIdentity::from_proc(&proc(1, "a", 0.0)); MAX_PROCS + 1];
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.services = Some(vec![ServiceTick::default(); MAX_SERVICES]);
+        assert!(check_tick(&tick).is_ok());
+        tick.services = Some(vec![ServiceTick::default(); MAX_SERVICES + 1]);
+        assert!(check_tick(&tick).is_err());
+
+        let mut tick = tick_at(1);
+        tick.power.thermal_zones = vec![Default::default(); MAX_SENSORS];
+        tick.power.fans = vec![Default::default(); MAX_SENSORS];
+        assert!(check_tick(&tick).is_ok());
+        tick.power.fans.push(Default::default());
+        assert!(check_tick(&tick).is_err());
+        tick.power.fans.pop();
+        tick.power.thermal_zones.push(Default::default());
+        assert!(check_tick(&tick).is_err());
+    }
+
+    #[test]
+    fn a_tick_with_too_many_cores_is_refused_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tick = tick_at(2);
+        tick.cpu.per_core = vec![1.0; MAX_CORES];
+
+        let at = dir.path().join("at.swr");
+        write_ticks(&at, &[tick_at(1), tick.clone()]);
+        assert_eq!(read(&at).unwrap()[1].cpu.per_core.len(), MAX_CORES);
+
+        tick.cpu.per_core.push(1.0);
+        let over = dir.path().join("over.swr");
+        write_ticks(&over, &[tick_at(1), tick]);
+        assert!(refusal(read(&over)).contains("CPU cores"));
+        assert!(count(&over).is_err());
+        // The streaming reader still hands over the ticks before it.
+        assert_eq!(RecordingReader::open(&over).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_a_tick_time_past_the_supported_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = dir.path().join("latest.swr");
+        write_ticks(&latest, &[tick_at(MAX_TIME_SECS)]);
+        let snaps = read(&latest).unwrap();
+        // The conversion every view performs.
+        let shown: DateTime<Local> = snaps[0].t.into();
+        assert!(!shown.format("%Y-%m-%d %H:%M:%S").to_string().is_empty());
+
+        for secs in [MAX_TIME_SECS + 1, 10_000_000_000_000, i64::MAX as u64] {
+            // Windows cannot hold a SystemTime much past the year 30000,
+            // so the largest values only exist as inputs elsewhere.
+            if SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_secs(secs))
+                .is_none()
+            {
+                continue;
+            }
+            let path = dir.path().join(format!("{secs}.swr"));
+            write_ticks(&path, &[tick_at(secs)]);
+            assert!(refusal(read(&path)).contains("timestamp"), "{secs}");
+        }
+    }
+
+    #[test]
+    fn a_start_time_past_the_supported_range_reads_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start.swr");
+        let at = |secs: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let mut tick = tick_at(1);
+        for (pid, start) in [
+            (1, at(1_700_000_000)),
+            (2, at(MAX_TIME_SECS)),
+            (3, at(MAX_TIME_SECS + 1)),
+            // Past the supported range and still within what Windows holds.
+            (4, at(900_000_000_000)),
+            (5, None),
+        ] {
+            let p = ProcTick {
+                start_time: start,
+                ..proc(pid, "p", 0.0)
+            };
+            tick.new_procs.push(ProcIdentity::from_proc(&p));
+            tick.proc_volatile.push(ProcVolatile::from_proc(&p));
+        }
+        write_ticks(&path, &[tick]);
+        let procs = &read(&path).unwrap()[0].procs;
+        assert_eq!(procs[0].start_time, at(1_700_000_000));
+        assert_eq!(procs[1].start_time, at(MAX_TIME_SECS));
+        assert_eq!(procs[2].start_time, None);
+        assert_eq!(procs[3].start_time, None);
+        assert_eq!(procs[4].start_time, None);
+    }
+
+    #[test]
+    fn non_finite_numbers_read_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floats.swr");
+        let mut snap = snap_at(1);
+        snap.cpu.usage_pct = f32::NAN;
+        snap.cpu.load_1 = f32::INFINITY;
+        snap.cpu.per_core = vec![f32::NAN, 12.5, f32::NEG_INFINITY];
+        snap.disk_io.read_rate = f64::NAN;
+        snap.disks = vec![DiskUsageTick {
+            usage_pct: f32::NAN,
+            ..Default::default()
+        }];
+        snap.net = vec![InterfaceTick {
+            rx_rate: f64::INFINITY,
+            tx_rate: 2048.0,
+            ..Default::default()
+        }];
+        snap.gpus = vec![GpuTick {
+            util_pct: Some(f32::NAN),
+            temp_c: Some(61.0),
+            ..Default::default()
+        }];
+        snap.power.system_power_w = Some(f32::INFINITY);
+        snap.power.battery = Some(crate::collect::model::BatteryTick {
+            charge_pct: f32::NAN,
+            health_pct: Some(f32::NAN),
+            ..Default::default()
+        });
+        snap.power.thermal_zones = vec![crate::collect::model::ThermalZone {
+            name: "cpu".into(),
+            temp_c: f32::NAN,
+        }];
+        snap.pressure = Some(PressureTick {
+            cpu_some: f32::NAN,
+            io_full: 3.5,
+            ..Default::default()
+        });
+        snap.procs = vec![ProcTick {
+            cpu_pct: f32::NAN,
+            io_read_rate: f64::NEG_INFINITY,
+            io_write_rate: 4096.0,
+            net_rx_rate: Some(f64::NAN),
+            gpu_pct: Some(f32::INFINITY),
+            power_w: Some(f32::NAN),
+            ..proc(1, "p", 0.0)
+        }];
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&snap).unwrap();
+        }
+        let s = &read(&path).unwrap()[0];
+        assert_eq!(s.cpu.usage_pct, 0.0);
+        assert_eq!(s.cpu.load_1, 0.0);
+        assert_eq!(s.cpu.per_core, vec![0.0, 12.5, 0.0]);
+        assert_eq!(s.disk_io.read_rate, 0.0);
+        assert_eq!(s.disks[0].usage_pct, 0.0);
+        assert_eq!((s.net[0].rx_rate, s.net[0].tx_rate), (0.0, 2048.0));
+        assert_eq!(s.gpus[0].util_pct, Some(0.0));
+        assert_eq!(s.gpus[0].temp_c, Some(61.0));
+        assert_eq!(s.power.system_power_w, Some(0.0));
+        let battery = s.power.battery.as_ref().unwrap();
+        assert_eq!((battery.charge_pct, battery.health_pct), (0.0, Some(0.0)));
+        assert_eq!(s.power.thermal_zones[0].temp_c, 0.0);
+        let pressure = s.pressure.unwrap();
+        assert_eq!((pressure.cpu_some, pressure.io_full), (0.0, 3.5));
+        let p = &s.procs[0];
+        assert_eq!(p.cpu_pct, 0.0);
+        assert_eq!((p.io_read_rate, p.io_write_rate), (0.0, 4096.0));
+        assert_eq!(p.net_rx_rate, Some(0.0));
+        assert_eq!(p.net_tx_rate, None);
+        assert_eq!(p.gpu_pct, Some(0.0));
+        assert_eq!(p.power_w, Some(0.0));
+    }
+
+    /// Finite values far outside any real reading are pulled in, so a
+    /// sum across a list can't overflow to infinity; ordinary values,
+    /// negative ones included, pass through untouched.
+    #[test]
+    fn finite_numbers_keep_their_value_within_the_magnitude_cap() {
+        let mut snap = snap_at(1);
+        snap.disk_io.read_rate = f64::MAX;
+        snap.disk_io.write_rate = 123_456_789.25;
+        snap.cpu.usage_pct = f32::MAX;
+        snap.cpu.load_1 = -0.5;
+        make_finite(&mut snap);
+        assert_eq!(snap.disk_io.read_rate, MAX_MAGNITUDE);
+        assert_eq!(snap.disk_io.write_rate, 123_456_789.25);
+        assert_eq!(snap.cpu.usage_pct, MAX_MAGNITUDE as f32);
+        assert_eq!(snap.cpu.load_1, -0.5);
+    }
+
+    #[test]
+    fn process_state_is_scrubbed_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.swr");
+        let mut snap = snap_at(1);
+        snap.procs = ['R', '\u{1b}', '\u{9b}', '\u{202e}']
+            .into_iter()
+            .zip(1..)
+            .map(|(state, pid)| ProcTick {
+                state,
+                ..proc(pid, "p", 0.0)
+            })
+            .collect();
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&snap).unwrap();
+        }
+        let states: Vec<char> = read(&path).unwrap()[0]
+            .procs
+            .iter()
+            .map(|p| p.state)
+            .collect();
+        assert_eq!(states, vec!['R', '·', '·', '·']);
     }
 
     // ── run_ring ─────────────────────────────────────────────────────
@@ -1265,7 +2776,7 @@ mod tests {
 
         let handle = std::thread::spawn({
             let ring_dir = ring_dir.clone();
-            move || run_ring(&ring_dir, keep, chunk_duration, tick, &stop)
+            move || run_ring(&ring_dir, keep, None, chunk_duration, tick, &stop)
         });
 
         wait_for_first_chunk(&ring_dir);
@@ -1326,6 +2837,7 @@ mod tests {
                 run_ring(
                     &ring_dir,
                     Duration::from_secs(3600),
+                    None,
                     Duration::from_secs(3600),
                     Duration::from_millis(15),
                     &stop,
@@ -1350,6 +2862,89 @@ mod tests {
         assert!(!snaps.is_empty(), "final chunk was not flushed on stop");
     }
 
+    #[test]
+    fn ring_recorder_closes_a_chunk_early_and_prunes_to_max_size() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring_dir = dir.path().to_path_buf();
+        fs::write(ring_dir.join("notes.swr"), vec![0u8; 4096]).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        // An hour per chunk and an hour of retention, so only the size
+        // limit can rotate or prune. Any block is over half of 64
+        // bytes, so each one closes its chunk.
+        let handle = std::thread::spawn({
+            let (ring_dir, stop) = (ring_dir.clone(), Arc::clone(&stop));
+            move || {
+                run_ring(
+                    &ring_dir,
+                    Duration::from_secs(3600),
+                    Some(64),
+                    Duration::from_secs(3600),
+                    Duration::from_millis(10),
+                    &stop,
+                )
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < 3 {
+            assert!(Instant::now() < deadline, "no chunk was closed for size");
+            assert!(!handle.is_finished(), "the recorder ended early");
+            let now: Vec<_> = list_chunks(&ring_dir)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.path)
+                .collect();
+            // The chunk being written, and for a moment the one just
+            // closed, before the prune that follows its replacement.
+            assert!(now.len() <= 2, "ring holds {now:?}");
+            seen.extend(now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap().unwrap();
+
+        // Pruned once more after the final flush, so nothing closed
+        // just before the stop is left over.
+        let left = list_chunks(&ring_dir).unwrap();
+        assert_eq!(left.len(), 1, "only the chunk in use is kept");
+        assert!(!read(&left[0].path).unwrap().is_empty());
+        assert!(ring_dir.join("notes.swr").exists());
+    }
+
+    #[test]
+    fn a_second_recorder_on_the_same_ring_is_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring_dir = dir.path().to_path_buf();
+        let hour = Duration::from_secs(3600);
+        let tick = Duration::from_millis(15);
+        let stop = Arc::new(AtomicBool::new(false));
+        let first = std::thread::spawn({
+            let (ring_dir, stop) = (ring_dir.clone(), Arc::clone(&stop));
+            move || run_ring(&ring_dir, hour, None, hour, tick, &stop)
+        });
+        wait_for_first_chunk(&ring_dir);
+
+        // Never asked to stop: it has to return on its own.
+        let err = run_ring(&ring_dir, hour, None, hour, tick, &AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already recording"), "{err}");
+        assert_eq!(list_chunks(&ring_dir).unwrap().len(), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        first.join().unwrap().unwrap();
+
+        // The lock goes with the recorder that held it.
+        let stop = AtomicBool::new(true);
+        run_ring(&ring_dir, hour, None, hour, tick, &stop).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn ring_directory_and_chunks_are_owner_only() {
@@ -1370,6 +2965,7 @@ mod tests {
                 run_ring(
                     &ring_dir,
                     Duration::from_secs(3600),
+                    None,
                     Duration::from_secs(3600),
                     Duration::from_millis(15),
                     &stop,

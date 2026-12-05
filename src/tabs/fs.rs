@@ -65,11 +65,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
 
     let mut lines = vec![header];
     let mut sorted = snap.disks.clone();
-    sorted.sort_by(|a, b| {
-        b.usage_pct
-            .partial_cmp(&a.usage_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sorted.sort_by(|a, b| b.usage_pct.total_cmp(&a.usage_pct));
     let take = inner.height.saturating_sub(1) as usize;
     let rendered_rows = sorted.iter().take(take).count();
     for (i, d) in sorted.iter().take(take).enumerate() {

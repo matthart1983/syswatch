@@ -69,17 +69,11 @@ pub(crate) fn proc_matches(p: &ProcTick, needle: &str) -> bool {
 
 fn sort_in_place(out: &mut [ProcTick], key: ProcSort) {
     match key {
-        ProcSort::Cpu => out.sort_by(|a, b| {
-            b.cpu_pct
-                .partial_cmp(&a.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
+        ProcSort::Cpu => out.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
         ProcSort::Rss => out.sort_by(|a, b| b.mem_rss.cmp(&a.mem_rss)),
         ProcSort::Io => out.sort_by(|a, b| {
             let total = |p: &ProcTick| p.io_read_rate + p.io_write_rate;
-            total(b)
-                .partial_cmp(&total(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            total(b).total_cmp(&total(a))
         }),
         ProcSort::Start => out.sort_by(|a, b| b.start_time.cmp(&a.start_time)),
         ProcSort::Name => out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
@@ -88,13 +82,11 @@ fn sort_in_place(out: &mut [ProcTick], key: ProcSort) {
             // bottom rather than appearing as a top match.
             let av = a.gpu_pct.unwrap_or(0.0);
             let bv = b.gpu_pct.unwrap_or(0.0);
-            bv.partial_cmp(&av).unwrap_or(std::cmp::Ordering::Equal)
+            bv.total_cmp(&av)
         }),
         ProcSort::Net => out.sort_by(|a, b| {
             let total = |p: &ProcTick| p.net_rx_rate.unwrap_or(0.0) + p.net_tx_rate.unwrap_or(0.0);
-            total(b)
-                .partial_cmp(&total(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            total(b).total_cmp(&total(a))
         }),
     }
 }

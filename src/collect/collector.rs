@@ -575,11 +575,7 @@ impl Collector {
         }
         self.last_proc_io = next_io;
 
-        out.sort_by(|a, b| {
-            b.cpu_pct
-                .partial_cmp(&a.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        out.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
         out
     }
 }

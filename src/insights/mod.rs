@@ -394,11 +394,7 @@ fn insight_disk_full(snap: &Snapshot) -> Option<Insight> {
         .disks
         .iter()
         .filter(|d| d.total_bytes > 0 && !d.read_only)
-        .max_by(|a, b| {
-            a.usage_pct
-                .partial_cmp(&b.usage_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        .max_by(|a, b| a.usage_pct.total_cmp(&b.usage_pct))?;
     let severity = if worst.usage_pct >= 95.0 {
         Severity::Crit
     } else if worst.usage_pct >= 85.0 {
@@ -584,7 +580,7 @@ fn insight_gpu_pegged(h: &History, snap: &Snapshot) -> Option<Insight> {
         .gpus
         .iter()
         .filter_map(|g| g.util_pct.map(|u| (g, u)))
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(g, u)| format!("{} (vendor {}) at {:.0}%", g.name, g.vendor, u))
         .unwrap_or_else(|| "no per-device util reported".into());
     Some(Insight {
@@ -614,7 +610,7 @@ fn insight_vram_high(snap: &Snapshot) -> Option<Insight> {
             (Some(u), Some(t)) if t > 0 => Some((g, u, t, u as f32 / t as f32)),
             _ => None,
         })
-        .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))?;
+        .max_by(|a, b| a.3.total_cmp(&b.3))?;
     let (g, used, total, frac) = worst;
     let pct = frac * 100.0;
     let severity = if pct >= 95.0 {
@@ -692,9 +688,7 @@ fn insight_psi_io(snap: &Snapshot) -> Option<Insight> {
         .procs
         .iter()
         .max_by(|a, b| {
-            (a.io_read_rate + a.io_write_rate)
-                .partial_cmp(&(b.io_read_rate + b.io_write_rate))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            (a.io_read_rate + a.io_write_rate).total_cmp(&(b.io_read_rate + b.io_write_rate))
         })
         .filter(|p| p.io_read_rate + p.io_write_rate > 0.0)
         .map(|p| {
@@ -727,7 +721,7 @@ fn insight_energy_hog(h: &History, snap: &Snapshot) -> Option<Insight> {
         .proc_power_ewma
         .iter()
         .map(|(pid, w)| (*pid, *w))
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
     if ewma < 8.0 {
         return None;
     }

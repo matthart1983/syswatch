@@ -671,41 +671,80 @@ pub fn parse_retention(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
+/// Whether `name` is one this recorder gives its chunks
+/// ([`fresh_chunk_path`]): `chunk-*.swr`.
+fn is_chunk_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with("chunk-") && n.ends_with(".swr"))
+}
+
+/// The recorder's own chunk files in `ring_dir`, oldest first by
+/// mtime. Only regular files named like a chunk count. The type comes
+/// from `symlink_metadata`, so a link or a directory with a chunk's
+/// name is left out, as is any other file someone keeps there.
+fn list_chunks(ring_dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
+    let mut chunks = Vec::new();
+    for entry in fs::read_dir(ring_dir)?.filter_map(|e| e.ok()) {
+        if !is_chunk_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified() {
+            chunks.push((path, mtime));
+        }
+    }
+    chunks.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(chunks)
+}
+
 /// Remove chunk files in `ring_dir` whose mtime is older than `keep`.
 /// A chunk's mtime is its last-written time -- roughly when its
 /// newest data was captured, since nothing appends to a chunk again
 /// once it's rotated out. The single most recent chunk is never
 /// removed even if it's individually older than `keep`, so a
 /// recorder that's been paused or a `--keep` shorter than one chunk
-/// can't prune away the only file that exists. Returns the number of
-/// files removed.
-fn prune_chunks(ring_dir: &Path, keep: Duration) -> Result<usize> {
-    let mut entries: Vec<(PathBuf, SystemTime)> = fs::read_dir(ring_dir)
-        .context("listing ring directory")?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "swr"))
-        .filter_map(|e| {
-            e.metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| (e.path(), t))
-        })
-        .collect();
-    entries.sort_by_key(|(_, t)| *t);
+/// can't prune away the only file that exists. Only what
+/// [`list_chunks`] returns is considered.
+///
+/// A chunk that can't be removed, or a directory that can't be listed,
+/// is reported on stderr and left for the next pass: a recorder meant
+/// to run for days doesn't end over a file it couldn't delete. Returns
+/// the number of files removed.
+fn prune_chunks(ring_dir: &Path, keep: Duration) -> usize {
+    let chunks = match list_chunks(ring_dir) {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            eprintln!(
+                "syswatch: could not list {} to prune it: {e}",
+                ring_dir.display()
+            );
+            return 0;
+        }
+    };
 
     let cutoff = SystemTime::now()
         .checked_sub(keep)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let keepable = entries.len().saturating_sub(1);
+    let keepable = chunks.len().saturating_sub(1);
     let mut removed = 0;
-    for (path, mtime) in entries.into_iter().take(keepable) {
+    for (path, mtime) in chunks.into_iter().take(keepable) {
         if mtime < cutoff {
-            fs::remove_file(&path)
-                .with_context(|| format!("removing expired chunk {}", path.display()))?;
-            removed += 1;
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => eprintln!(
+                    "syswatch: could not remove expired chunk {}: {e}",
+                    path.display()
+                ),
+            }
         }
     }
-    Ok(removed)
+    removed
 }
 
 /// Run the unattended recorder: sample on `tick`, write into
@@ -762,7 +801,7 @@ pub fn run_ring(
                 current = Some(Recorder::create(fresh_chunk_path(ring_dir, chunk_seq))?);
                 chunk_seq += 1;
                 chunk_started = now;
-                prune_chunks(ring_dir, keep)?;
+                prune_chunks(ring_dir, keep);
             }
 
             if chunk_seq == 1 && !recorded {
@@ -1243,7 +1282,7 @@ mod tests {
         // Not a .swr file -- must survive regardless of age.
         touch_chunk(dir.path(), "notes.txt", Duration::from_secs(3600 * 100));
 
-        let removed = prune_chunks(dir.path(), Duration::from_secs(3600 * 24)).unwrap();
+        let removed = prune_chunks(dir.path(), Duration::from_secs(3600 * 24));
         assert_eq!(removed, 1);
         let remaining: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -1266,9 +1305,144 @@ mod tests {
             "chunk-only.swr",
             Duration::from_secs(3600 * 1000),
         );
-        let removed = prune_chunks(dir.path(), Duration::from_secs(1)).unwrap();
+        let removed = prune_chunks(dir.path(), Duration::from_secs(1));
         assert_eq!(removed, 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn prune_chunks_leaves_entries_that_are_not_its_own_chunk_files() {
+        let old = Duration::from_secs(3600 * 100);
+        let dir = tempfile::tempdir().unwrap();
+        touch_chunk(dir.path(), "chunk-old.swr", old);
+        touch_chunk(dir.path(), "chunk-new.swr", Duration::from_secs(60));
+        // Old enough to expire, but not files the recorder wrote.
+        touch_chunk(dir.path(), "notes.swr", old);
+        touch_chunk(dir.path(), "session-2026-01-01T00-00-00.swr", old);
+        touch_chunk(dir.path(), "chunk-notes.txt", old);
+        // A directory with a chunk's name, holding a file of its own.
+        for name in ["x.swr", "chunk-dir.swr"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            touch_chunk(&dir.path().join(name), "inner.txt", old);
+        }
+        // Links with a chunk's name, to a file outside the ring.
+        let outside = tempfile::tempdir().unwrap();
+        touch_chunk(outside.path(), "target.txt", old);
+        #[cfg(unix)]
+        for name in ["link.swr", "chunk-link.swr"] {
+            std::os::unix::fs::symlink(outside.path().join("target.txt"), dir.path().join(name))
+                .unwrap();
+        }
+
+        assert_eq!(prune_chunks(dir.path(), Duration::from_secs(3600)), 1);
+
+        let mut remaining: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        let mut expected = vec![
+            "chunk-dir.swr",
+            "chunk-new.swr",
+            "chunk-notes.txt",
+            "notes.swr",
+            "session-2026-01-01T00-00-00.swr",
+            "x.swr",
+        ];
+        if cfg!(unix) {
+            expected.extend(["chunk-link.swr", "link.swr"]);
+        }
+        expected.sort();
+        assert_eq!(remaining, expected);
+        assert!(dir.path().join("x.swr/inner.txt").exists());
+        assert!(dir.path().join("chunk-dir.swr/inner.txt").exists());
+        assert!(outside.path().join("target.txt").exists());
+    }
+
+    #[test]
+    fn prune_chunks_reports_nothing_removed_for_a_ring_it_cannot_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        assert_eq!(prune_chunks(&gone, Duration::from_secs(1)), 0);
+    }
+
+    /// Removing a file needs write access to its directory, so a
+    /// read-only ring makes every removal fail. Each is skipped, and
+    /// the same chunks go once the directory is writable again.
+    #[cfg(unix)]
+    #[test]
+    fn prune_chunks_skips_a_chunk_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::owner_only::effective_uid() == 0 {
+            return; // root removes from a read-only directory anyway
+        }
+        let dir = tempfile::tempdir().unwrap();
+        touch_chunk(dir.path(), "chunk-a.swr", Duration::from_secs(3600 * 30));
+        touch_chunk(dir.path(), "chunk-b.swr", Duration::from_secs(3600 * 20));
+        touch_chunk(dir.path(), "chunk-c.swr", Duration::from_secs(60));
+        let keep = Duration::from_secs(3600);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(prune_chunks(dir.path(), keep), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(prune_chunks(dir.path(), keep), 2);
+        assert!(dir.path().join("chunk-c.swr").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ring_recorder_keeps_recording_past_a_directory_named_like_a_chunk() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring_dir = dir.path().to_path_buf();
+        for name in ["dir.swr", "chunk-dir.swr"] {
+            fs::create_dir(ring_dir.join(name)).unwrap();
+            let handle = File::open(ring_dir.join(name)).unwrap();
+            handle
+                .set_modified(SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn({
+            let (ring_dir, stop) = (ring_dir.clone(), Arc::clone(&stop));
+            move || {
+                run_ring(
+                    &ring_dir,
+                    Duration::from_millis(100),
+                    Duration::from_millis(60),
+                    Duration::from_millis(20),
+                    &stop,
+                )
+            }
+        });
+        let chunk_files = || {
+            fs::read_dir(&ring_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .count()
+        };
+        // Several rotations, each of which prunes.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < 6 {
+            assert!(Instant::now() < deadline, "the recorder stopped rotating");
+            assert!(!handle.is_finished(), "the recorder ended early");
+            for e in fs::read_dir(&ring_dir).unwrap().filter_map(|e| e.ok()) {
+                seen.insert(e.file_name());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap().unwrap();
+        assert!(chunk_files() >= 1);
+        assert!(ring_dir.join("dir.swr").is_dir());
+        assert!(ring_dir.join("chunk-dir.swr").is_dir());
     }
 
     /// A block holding a valid tick stream, but compressed in zstd's pre-1.0

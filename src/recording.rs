@@ -808,6 +808,33 @@ fn prune_chunks(ring_dir: &Path, keep: Duration, max_size: Option<u64>, current:
     removed
 }
 
+/// File in the ring that a running recorder holds a lock on.
+const RING_LOCK_NAME: &str = ".lock";
+
+/// Take the ring for this recorder, or fail if another one has it.
+/// Two recorders on one ring would each prune the other's chunks,
+/// the one being written included. The lock is an advisory one on
+/// [`RING_LOCK_NAME`], released when the returned file is dropped or
+/// the process ends, however it ends, so nothing stale is left to
+/// clear. Where the lock file can't be opened or the filesystem has
+/// no locks, recording goes ahead without one, as it always did.
+fn lock_ring(ring_dir: &Path) -> Result<Option<File>> {
+    let Ok(file) = crate::owner_only::file_options()
+        .create(true)
+        .open(ring_dir.join(RING_LOCK_NAME))
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(anyhow!(
+            "another syswatch --record is already recording to {}",
+            ring_dir.display()
+        )),
+        Err(fs::TryLockError::Error(_)) => Ok(None),
+    }
+}
+
 /// Run the unattended recorder: sample on `tick`, write into
 /// rotating chunk files under `ring_dir` (a new one every
 /// `chunk_duration`), and prune chunks older than `keep` each time a
@@ -833,6 +860,7 @@ pub fn run_ring(
     use std::sync::atomic::Ordering;
 
     crate::owner_only::create_dir_all(ring_dir).context("creating ring directory")?;
+    let _lock = lock_ring(ring_dir)?;
 
     let mut collector = crate::collect::Collector::new(tick.as_millis() as u64);
     let mut current: Option<Recorder> = None;
@@ -979,7 +1007,7 @@ mod tests {
         let mut seen: Option<Instant> = None;
         while seen.is_none_or(|at| at.elapsed() < Duration::from_secs(2)) {
             assert!(Instant::now() < give_up, "no chunk appeared");
-            if seen.is_none() && fs::read_dir(&ring).unwrap().next().is_some() {
+            if seen.is_none() && !list_chunks(&ring).unwrap().is_empty() {
                 seen = Some(Instant::now());
             }
             socket.send_to(&[0; 1024], to).unwrap();
@@ -988,7 +1016,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         recorder.join().unwrap().unwrap();
 
-        let chunk = fs::read_dir(&ring).unwrap().next().unwrap().unwrap().path();
+        let chunk = list_chunks(&ring).unwrap().remove(0).path;
         let first = &read(&chunk).unwrap()[0];
         // A build sandbox, such as Nix's, can expose no interface
         // counters at all, which leaves no rate to check.
@@ -1687,27 +1715,18 @@ mod tests {
                 )
             }
         });
-        let chunk_files = || {
-            fs::read_dir(&ring_dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .count()
-        };
         // Several rotations, each of which prunes.
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen = std::collections::HashSet::new();
-        while seen.len() < 6 {
+        while seen.len() < 4 {
             assert!(Instant::now() < deadline, "the recorder stopped rotating");
             assert!(!handle.is_finished(), "the recorder ended early");
-            for e in fs::read_dir(&ring_dir).unwrap().filter_map(|e| e.ok()) {
-                seen.insert(e.file_name());
-            }
+            seen.extend(list_chunks(&ring_dir).unwrap().into_iter().map(|c| c.path));
             std::thread::sleep(Duration::from_millis(10));
         }
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap().unwrap();
-        assert!(chunk_files() >= 1);
+        assert!(!list_chunks(&ring_dir).unwrap().is_empty());
         assert!(ring_dir.join("dir.swr").is_dir());
         assert!(ring_dir.join("chunk-dir.swr").is_dir());
     }
@@ -1931,6 +1950,37 @@ mod tests {
         assert_eq!(left.len(), 1, "only the chunk in use is kept");
         assert!(!read(&left[0].path).unwrap().is_empty());
         assert!(ring_dir.join("notes.swr").exists());
+    }
+
+    #[test]
+    fn a_second_recorder_on_the_same_ring_is_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring_dir = dir.path().to_path_buf();
+        let hour = Duration::from_secs(3600);
+        let tick = Duration::from_millis(15);
+        let stop = Arc::new(AtomicBool::new(false));
+        let first = std::thread::spawn({
+            let (ring_dir, stop) = (ring_dir.clone(), Arc::clone(&stop));
+            move || run_ring(&ring_dir, hour, None, hour, tick, &stop)
+        });
+        wait_for_first_chunk(&ring_dir);
+
+        // Never asked to stop: it has to return on its own.
+        let err = run_ring(&ring_dir, hour, None, hour, tick, &AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already recording"), "{err}");
+        assert_eq!(list_chunks(&ring_dir).unwrap().len(), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        first.join().unwrap().unwrap();
+
+        // The lock goes with the recorder that held it.
+        let stop = AtomicBool::new(true);
+        run_ring(&ring_dir, hour, None, hour, tick, &stop).unwrap();
     }
 
     #[cfg(unix)]

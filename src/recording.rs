@@ -86,6 +86,35 @@ pub const FORMAT_VERSION: u16 = 3;
 const BLOCK_TICKS: usize = 60;
 const ZSTD_LEVEL: i32 = 3;
 
+/// Longest command line a recording stores, in bytes, marker included.
+/// A recorder keeps every identity it has written in memory for the
+/// life of the file, and a command line can run to megabytes, so
+/// without a cap both the file and the recorder grow with whatever
+/// argv the busiest process happens to carry. Applies to every
+/// recording, `R` sessions as well as `--record` chunks: they share
+/// this writer, and no view shows more than a screen's width of it.
+/// The live display reads the collector's snapshot, not this copy.
+const MAX_STORED_CMD_BYTES: usize = 4096;
+/// Ends a stored command line that was cut at the cap.
+const CMD_TRUNCATION_MARKER: &str = "…";
+
+/// `cmd` as a recording stores it: whole when it fits in
+/// [`MAX_STORED_CMD_BYTES`], otherwise cut on a char boundary with
+/// [`CMD_TRUNCATION_MARKER`] appended, the result still within the cap.
+fn stored_cmd(cmd: &str) -> String {
+    if cmd.len() <= MAX_STORED_CMD_BYTES {
+        return cmd.to_owned();
+    }
+    let mut end = MAX_STORED_CMD_BYTES - CMD_TRUNCATION_MARKER.len();
+    while !cmd.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + CMD_TRUNCATION_MARKER.len());
+    out.push_str(&cmd[..end]);
+    out.push_str(CMD_TRUNCATION_MARKER);
+    out
+}
+
 /// Local data dir for session files.
 pub fn dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("syswatch").join("sessions"))
@@ -121,7 +150,7 @@ impl ProcIdentity {
             ppid: p.ppid,
             user: p.user.clone(),
             name: p.name.clone(),
-            cmd: p.cmd.clone(),
+            cmd: stored_cmd(&p.cmd),
             start_time: p.start_time,
         }
     }
@@ -1133,6 +1162,66 @@ mod tests {
         assert!(parse_retention("24x").is_err()); // unknown unit
         assert!(parse_retention("-5h").is_err()); // negative
         assert!(parse_retention("0h").is_err()); // zero
+    }
+
+    // ── stored_cmd ───────────────────────────────────────────────────
+
+    #[test]
+    fn stored_cmd_keeps_a_command_line_within_the_cap_as_is() {
+        assert_eq!(stored_cmd(""), "");
+        assert_eq!(stored_cmd("/usr/bin/top -d 1"), "/usr/bin/top -d 1");
+        let at_cap = "a".repeat(MAX_STORED_CMD_BYTES);
+        assert_eq!(stored_cmd(&at_cap), at_cap);
+    }
+
+    #[test]
+    fn stored_cmd_cuts_a_long_command_line_and_marks_it() {
+        let long = "a".repeat(MAX_STORED_CMD_BYTES + 1);
+        let stored = stored_cmd(&long);
+        assert_eq!(stored.len(), MAX_STORED_CMD_BYTES);
+        assert!(stored.ends_with(CMD_TRUNCATION_MARKER));
+        let kept = stored.strip_suffix(CMD_TRUNCATION_MARKER).unwrap();
+        assert!(long.starts_with(kept));
+    }
+
+    #[test]
+    fn stored_cmd_cuts_on_a_char_boundary() {
+        // Three-byte chars, shifted by 0, 1 and 2 bytes so the cut point
+        // lands on, one past and two past a boundary.
+        for pad in 0..3 {
+            let long = format!("{}{}", "a".repeat(pad), "語".repeat(MAX_STORED_CMD_BYTES));
+            let stored = stored_cmd(&long);
+            assert!(stored.len() <= MAX_STORED_CMD_BYTES);
+            assert!(stored.len() > MAX_STORED_CMD_BYTES - 3);
+            let kept = stored.strip_suffix(CMD_TRUNCATION_MARKER).unwrap();
+            assert!(long.starts_with(kept));
+            assert!(kept.ends_with('語'));
+        }
+    }
+
+    #[test]
+    fn a_long_command_line_is_recorded_cut_and_replays_that_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("longcmd.swr");
+        let mut long = proc(7, "long", 1.0);
+        long.cmd = format!("/usr/bin/long {}", "é".repeat(1 << 20));
+        let mut snap = snap_at(1);
+        snap.procs = vec![long.clone(), proc(8, "short", 2.0)];
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&snap).unwrap();
+            // Same pid, same command line: still one identity, not a
+            // new one each tick because the stored copy differs.
+            snap.t += Duration::from_secs(1);
+            rec.push(&snap).unwrap();
+            assert_eq!(rec.tracker.known[&7].cmd.len(), MAX_STORED_CMD_BYTES - 1);
+        }
+        assert!(fs::metadata(&path).unwrap().len() < 64 * 1024);
+        let back = read(&path).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].procs[0].cmd, stored_cmd(&long.cmd));
+        assert!(back[1].procs[0].cmd.ends_with(CMD_TRUNCATION_MARKER));
+        assert_eq!(back[0].procs[1].cmd, "/usr/bin/short");
     }
 
     // ── prune_chunks ─────────────────────────────────────────────────

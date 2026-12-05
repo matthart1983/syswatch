@@ -24,7 +24,7 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where helpers are looked up when the effective uid is 0.
 #[cfg(unix)]
-const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
 
 /// Run `program` with `args`, capturing stdout. Bytes that are not UTF-8
 /// come back as U+FFFD and the rest of the output is kept. Returns `None` if the

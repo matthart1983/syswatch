@@ -83,6 +83,13 @@ impl CollectorHandle {
     pub fn set_paused(&self, paused: bool) {
         self.ctrl.paused.store(paused, Ordering::Relaxed);
     }
+
+    /// True once the worker thread has ended, by a panic or otherwise. It
+    /// only returns when this handle is dropped, so while the handle lives
+    /// an ended thread means no further snapshots are coming.
+    pub fn stopped(&self) -> bool {
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for CollectorHandle {
@@ -110,6 +117,8 @@ fn run_loop(tx: SyncSender<Snapshot>, ctrl: Arc<Control>, tick_ms: u64) {
             std::thread::sleep(SLICE.min(next_sample.saturating_duration_since(now).max(SLICE)));
             continue;
         }
+        #[cfg(debug_assertions)]
+        crate::ui::tty::debug_panic_point("collector");
         let snap = collector.sample();
         match tx.try_send(snap) {
             Ok(()) => {}

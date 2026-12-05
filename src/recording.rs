@@ -2569,6 +2569,14 @@ mod tests {
         assert!(!shown.format("%Y-%m-%d %H:%M:%S").to_string().is_empty());
 
         for secs in [MAX_TIME_SECS + 1, 10_000_000_000_000, i64::MAX as u64] {
+            // Windows cannot hold a SystemTime much past the year 30000,
+            // so the largest values only exist as inputs elsewhere.
+            if SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_secs(secs))
+                .is_none()
+            {
+                continue;
+            }
             let path = dir.path().join(format!("{secs}.swr"));
             write_ticks(&path, &[tick_at(secs)]);
             assert!(refusal(read(&path)).contains("timestamp"), "{secs}");
@@ -2585,7 +2593,8 @@ mod tests {
             (1, at(1_700_000_000)),
             (2, at(MAX_TIME_SECS)),
             (3, at(MAX_TIME_SECS + 1)),
-            (4, at(i64::MAX as u64)),
+            // Past the supported range and still within what Windows holds.
+            (4, at(900_000_000_000)),
             (5, None),
         ] {
             let p = ProcTick {

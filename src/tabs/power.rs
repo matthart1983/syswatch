@@ -796,6 +796,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn draw_status_no_sensor_does_not_mention_powermetrics() {
         let pwr = PowerTick::default();

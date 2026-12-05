@@ -25,6 +25,7 @@ use serde::Serialize;
 use crate::app::History;
 use crate::collect::{Collector, Snapshot};
 use crate::config::{MAX_TICK_MS, MIN_TICK_MS};
+use crate::display_path::{display_path, display_text};
 use crate::insights::{self, Insight};
 use crate::recording;
 use crate::ui::widgets::human_bytes;
@@ -289,8 +290,18 @@ impl DiffReport {
     }
 
     fn print_text(&self) {
-        println!("from: {} ({})", self.from_label, self.from_t.to_rfc3339());
-        println!("to:   {} ({})\n", self.to_label, self.to_t.to_rfc3339());
+        // The labels hold file names. `--json` escapes them; here they are
+        // made safe to print.
+        println!(
+            "from: {} ({})",
+            display_text(&self.from_label),
+            self.from_t.to_rfc3339()
+        );
+        println!(
+            "to:   {} ({})\n",
+            display_text(&self.to_label),
+            self.to_t.to_rfc3339()
+        );
         println!(
             "cpu        {:.1}% -> {:.1}%",
             self.cpu_pct.0, self.cpu_pct.1
@@ -337,17 +348,17 @@ impl DiffReport {
 }
 
 pub fn run_diff(a: &Path, b: Option<&Path>, json: bool) -> Result<()> {
-    let snaps_a = recording::read(a).with_context(|| format!("reading {}", a.display()))?;
+    let snaps_a = recording::read(a).with_context(|| format!("reading {}", display_path(a)))?;
     if snaps_a.is_empty() {
-        bail!("{} contains no snapshots", a.display());
+        bail!("{} contains no snapshots", display_path(a));
     }
 
     let report = match b {
         Some(b_path) => {
-            let snaps_b =
-                recording::read(b_path).with_context(|| format!("reading {}", b_path.display()))?;
+            let snaps_b = recording::read(b_path)
+                .with_context(|| format!("reading {}", display_path(b_path)))?;
             if snaps_b.is_empty() {
-                bail!("{} contains no snapshots", b_path.display());
+                bail!("{} contains no snapshots", display_path(b_path));
             }
             DiffReport::compute(
                 snaps_a.last().unwrap(),
@@ -360,7 +371,7 @@ pub fn run_diff(a: &Path, b: Option<&Path>, json: bool) -> Result<()> {
             if snaps_a.len() < 2 {
                 bail!(
                     "{} has only one snapshot -- nothing to diff. Pass a second file to compare two recordings.",
-                    a.display()
+                    display_path(a)
                 );
             }
             DiffReport::compute(

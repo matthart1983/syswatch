@@ -5,6 +5,7 @@ mod app;
 mod atomic_file;
 mod collect;
 mod config;
+mod display_path;
 mod insights;
 mod owner_only;
 mod recording;
@@ -228,7 +229,7 @@ fn main() -> Result<()> {
 
         eprintln!(
             "syswatch: recording to {} (keeping {:?}, Ctrl-C to stop)",
-            ring_dir.display(),
+            display_path::display_path(&ring_dir),
             keep
         );
         return recording::run_ring(&ring_dir, keep, recording::RING_CHUNK_DURATION, tick, &stop);
@@ -246,19 +247,13 @@ fn main() -> Result<()> {
     // whole file here just to hand it off. Default-tab override goes
     // to Timeline since that's where scrubbing lives.
     let replay = if let Some(path) = cli.replay {
+        let shown = display_path::display_path(&path);
         let total = recording::count(&path)
-            .map_err(|e| anyhow::anyhow!("could not read recording {}: {}", path.display(), e))?;
+            .map_err(|e| anyhow::anyhow!("could not read recording {}: {}", shown, e))?;
         if total == 0 {
-            return Err(anyhow::anyhow!(
-                "recording {} contains no snapshots",
-                path.display()
-            ));
+            return Err(anyhow::anyhow!("recording {} contains no snapshots", shown));
         }
-        eprintln!(
-            "syswatch: replaying {} snapshots from {}",
-            total,
-            path.display()
-        );
+        eprintln!("syswatch: replaying {} snapshots from {}", total, shown);
         Some(app::ReplaySource { path, total })
     } else {
         None

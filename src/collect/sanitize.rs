@@ -84,6 +84,9 @@ pub fn scrub_snapshot(snap: &mut Snapshot) {
         scrub(&mut p.user);
         scrub(&mut p.name);
         scrub(&mut p.cmd);
+        if unsafe_for_display(p.state) {
+            p.state = REPLACEMENT;
+        }
     }
 
     for g in &mut snap.gpus {
@@ -163,6 +166,29 @@ mod tests {
         let before = s.clone();
         scrub(&mut s);
         assert_eq!(s, before);
+    }
+
+    /// `state` is a single `char`, printed in the process tables like
+    /// any other field.
+    #[test]
+    fn process_state_char_is_scrubbed() {
+        let state_after = |state: char| {
+            let mut snap = Snapshot {
+                procs: vec![ProcTick {
+                    state,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            scrub_snapshot(&mut snap);
+            snap.procs[0].state
+        };
+        for c in ['\u{1b}', '\u{7}', '\u{9b}', '\u{9d}', '\u{202e}', '\n'] {
+            assert_eq!(state_after(c), '·', "{c:?}");
+        }
+        for c in ['R', 'S', 'Z', '?', ' '] {
+            assert_eq!(state_after(c), c);
+        }
     }
 
     #[test]

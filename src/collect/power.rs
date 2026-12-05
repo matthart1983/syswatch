@@ -138,6 +138,14 @@ fn sample_inner() -> PowerTick {
         tick.source = PowerSource::Battery;
     }
 
+    // Apple SMC-style hwmon chips publish whole-machine power ("Total System
+    // Power"). Prefer it: battery `power_now` only measures what leaves the
+    // battery.
+    if let Some(w) = collect_hwmon_system_power_w(Path::new("/sys/class/hwmon")) {
+        tick.system_power_w = Some(w);
+        tick.system_power_is_total = true;
+    }
+
     // Thermal zones.
     if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
         for entry in entries.flatten() {
@@ -523,6 +531,58 @@ fn collect_hwmon_fans(hwmon_root: &std::path::Path) -> Vec<FanTick> {
     fans
 }
 
+/// Whole-machine power from hwmon. Apple SMC exposes a `powerN_input`
+/// labelled "Total System Power"; battery `power_now` only measures what
+/// leaves the battery and misses AC input. Picks the first positive match in
+/// stable chip/index order.
+#[cfg(any(target_os = "linux", test))]
+fn collect_hwmon_system_power_w(hwmon_root: &std::path::Path) -> Option<f32> {
+    let mut chips: Vec<std::path::PathBuf> = std::fs::read_dir(hwmon_root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    chips.sort();
+
+    for chip in chips {
+        let Ok(files) = std::fs::read_dir(&chip) else {
+            continue;
+        };
+        let mut indices: Vec<u32> = files
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("power")?
+                    .strip_suffix("_input")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect();
+        indices.sort_unstable();
+
+        for i in indices {
+            let is_system =
+                read_trim(&chip.join(format!("power{}_label", i))).is_some_and(|label| {
+                    label.eq_ignore_ascii_case("total system power")
+                        || label.eq_ignore_ascii_case("system power")
+                });
+            if !is_system {
+                continue;
+            }
+            let Some(uw) = read_trim(&chip.join(format!("power{}_input", i)))
+                .and_then(|s| s.parse::<f32>().ok())
+            else {
+                continue;
+            };
+            if uw > 0.0 {
+                return Some(uw / 1_000_000.0);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +791,70 @@ mod tests {
     fn hwmon_fans_missing_root_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         assert!(collect_hwmon_fans(&dir.path().join("does-not-exist")).is_empty());
+    }
+
+    // ── hwmon whole-machine power ────────────────────────────────────────
+
+    fn mk_power_chip(root: &std::path::Path, dir: &str, name: &str, powers: &[(u32, &str, &str)]) {
+        let chip = root.join(dir);
+        std::fs::create_dir_all(&chip).unwrap();
+        write(&chip.join("name"), name);
+        for (i, label, input) in powers {
+            write(&chip.join(format!("power{}_label", i)), label);
+            write(&chip.join(format!("power{}_input", i)), input);
+        }
+    }
+
+    #[test]
+    fn hwmon_system_power_prefers_total_system_power() {
+        // Captured from macsmc_hwmon on an M2 Pro: total, AC input, rail,
+        // heatpipe. Only the total describes the machine.
+        let dir = tempfile::tempdir().unwrap();
+        mk_power_chip(
+            dir.path(),
+            "hwmon2",
+            "macsmc_hwmon",
+            &[
+                (1, "Total System Power", "15500688"),
+                (2, "AC Input Power", "1"),
+                (3, "3.8 V Rail Power", "0"),
+                (4, "Heatpipe Power", "5027732"),
+            ],
+        );
+        let w = collect_hwmon_system_power_w(dir.path()).unwrap();
+        assert!((w - 15.500_688).abs() < 1e-3, "got {w}");
+    }
+
+    #[test]
+    fn hwmon_system_power_ignores_rails_and_zero_total() {
+        let dir = tempfile::tempdir().unwrap();
+        mk_power_chip(
+            dir.path(),
+            "hwmon0",
+            "psu",
+            &[
+                (1, "AC Input Power", "1000000"),
+                (4, "Heatpipe Power", "500000"),
+            ],
+        );
+        assert_eq!(collect_hwmon_system_power_w(dir.path()), None);
+
+        mk_power_chip(
+            dir.path(),
+            "hwmon1",
+            "macsmc_hwmon",
+            &[(1, "Total System Power", "0")],
+        );
+        assert_eq!(collect_hwmon_system_power_w(dir.path()), None);
+    }
+
+    #[test]
+    fn hwmon_system_power_missing_root_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            collect_hwmon_system_power_w(&dir.path().join("does-not-exist")),
+            None
+        );
     }
 
     #[cfg(target_os = "macos")]

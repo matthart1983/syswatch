@@ -15,6 +15,8 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+## [0.14.7] - 2026-12-06
+
 ### Security
 
 - Reading a recording is now bounded. `--replay` and `diff` refuse a file

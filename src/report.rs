@@ -348,37 +348,38 @@ impl DiffReport {
 }
 
 pub fn run_diff(a: &Path, b: Option<&Path>, json: bool) -> Result<()> {
-    let snaps_a = recording::read(a).with_context(|| format!("reading {}", display_path(a)))?;
-    if snaps_a.is_empty() {
+    let Some((first_a, last_a, ticks_a)) =
+        recording::read_ends(a).with_context(|| format!("reading {}", display_path(a)))?
+    else {
         bail!("{} contains no snapshots", display_path(a));
-    }
+    };
 
     let report = match b {
         Some(b_path) => {
-            let snaps_b = recording::read(b_path)
-                .with_context(|| format!("reading {}", display_path(b_path)))?;
-            if snaps_b.is_empty() {
+            let Some((_, last_b, ticks_b)) = recording::read_ends(b_path)
+                .with_context(|| format!("reading {}", display_path(b_path)))?
+            else {
                 bail!("{} contains no snapshots", display_path(b_path));
-            }
+            };
             DiffReport::compute(
-                snaps_a.last().unwrap(),
-                snaps_b.last().unwrap(),
-                format!("{} (last of {})", a.display(), snaps_a.len()),
-                format!("{} (last of {})", b_path.display(), snaps_b.len()),
+                &last_a,
+                &last_b,
+                format!("{} (last of {})", a.display(), ticks_a),
+                format!("{} (last of {})", b_path.display(), ticks_b),
             )
         }
         None => {
-            if snaps_a.len() < 2 {
+            if ticks_a < 2 {
                 bail!(
                     "{} has only one snapshot -- nothing to diff. Pass a second file to compare two recordings.",
                     display_path(a)
                 );
             }
             DiffReport::compute(
-                snaps_a.first().unwrap(),
-                snaps_a.last().unwrap(),
+                &first_a,
+                &last_a,
                 format!("{} (first)", a.display()),
-                format!("{} (last of {})", a.display(), snaps_a.len()),
+                format!("{} (last of {})", a.display(), ticks_a),
             )
         }
     };

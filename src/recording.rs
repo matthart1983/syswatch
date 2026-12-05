@@ -1021,6 +1021,30 @@ pub fn count(path: &Path) -> Result<usize> {
     Ok(ticks)
 }
 
+/// The first and last ticks of a .swr file and how many it holds, read
+/// in one pass that keeps at most two decoded ticks at a time. `None`
+/// for a file with no ticks. `diff` compares only these two, so it has
+/// no need to hold the whole recording.
+pub fn read_ends(path: &Path) -> Result<Option<(Snapshot, Snapshot, usize)>> {
+    let mut reader = RecordingReader::open(path)?;
+    let mut first: Option<Snapshot> = None;
+    let mut last: Option<Snapshot> = None;
+    let mut ticks = 0usize;
+    for snap in reader.by_ref() {
+        ticks += 1;
+        if first.is_none() {
+            first = Some(snap);
+        } else {
+            last = Some(snap);
+        }
+    }
+    reader.finish()?;
+    Ok(first.map(|first| {
+        let last = last.unwrap_or_else(|| first.clone());
+        (first, last, ticks)
+    }))
+}
+
 // ── Unattended recording (`syswatch --record --keep`) ──────────────────
 
 /// Directory for `--record`'s rotating chunk files. Separate from

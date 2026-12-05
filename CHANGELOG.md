@@ -15,8 +15,40 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Security
+
+- Reading a recording is now bounded. `--replay` and `diff` refuse a file
+  whose block, tick or list sizes exceed fixed limits, with an error naming
+  the limit, where earlier versions could use gigabytes of memory, stop
+  responding or crash on a small malformed file. A recording that decodes
+  to more than 2 GiB (512 MiB on 32-bit) is refused. That is about 4.5
+  hours at a 1 s tick on a 200-process desktop, and less at a faster tick
+  or on a busier host.
+- A recording with an out-of-range timestamp, a non-finite number or a
+  control character in a process's state column no longer crashes the
+  viewer or reaches the terminal.
+- `diff` and `--replay` replace control characters in the file names they
+  print.
+- The config and recordings are read only from regular files. A FIFO or a
+  device at either path is refused at once and no longer hangs startup. An
+  unreadable config now prints a one-line warning and syswatch starts with
+  the defaults.
+- Output from `ss`, `systemctl` and the macOS helpers is kept when it
+  contains bytes that are not UTF-8. One such byte in a process name used
+  to empty the Procs tab's connection columns. Process names with spaces,
+  quotes or `pid=` in them are attributed to the right process. Helpers run
+  with `LC_ALL=C`, and under root they are looked up on a fixed `PATH`.
+- Recordings store at most 4 KiB of each command line. The live view and
+  `S` snapshots still show all of it.
+- `--record` prunes only its own `chunk-*.swr` files. Other entries in the
+  ring are left alone, and one that cannot be removed is logged and no
+  longer stops the recorder.
+
 ### Added
 
+- `--record --max-size <SIZE>` limits the ring's disk use, for example
+  `--max-size 500M`. The oldest chunks go first. Without it only `--keep`
+  applies, as before.
 - Linux Apple Silicon GPU support (linux-aurora): utilization is derived from the
   cumulative `busy_ns` counter in `agx_stats`, power from `power_mw`,
   qualified renderer/tiler percentages are used directly where the firmware
@@ -27,6 +59,14 @@ brackets are issues and pull requests.
 
 ### Fixed
 
+- The terminal is restored after a panic, an error, SIGTERM, SIGINT,
+  SIGHUP or a closed terminal. Earlier versions could leave it in raw mode
+  on the alternate screen.
+- When the collector thread stops, the header shows `STALLED` in place of
+  `LIVE`, and syswatch exits with status 1 and the reason. Earlier versions
+  kept showing the last sample as live.
+- A second `syswatch --record` on the same ring exits with a message. Two
+  recorders used to prune each other's chunks.
 - Linux battery time remaining is read from `time_to_empty_now` /
   `time_to_full_now` (with `_avg` and energy ÷ power fallbacks) instead of
   staying on "calculating…" forever. When no trustworthy estimate exists,

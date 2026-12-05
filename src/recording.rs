@@ -396,6 +396,8 @@ pub struct Recorder {
     /// Length-prefixed postcard records for the block being built.
     pending: Vec<u8>,
     pending_ticks: usize,
+    /// Bytes handed to the file so far: the header plus every block.
+    written: u64,
     /// Number of snapshots successfully appended (for the footer flash
     /// and "stop" status line).
     pub count: u64,
@@ -414,18 +416,26 @@ impl Recorder {
             .open(&path)?;
         let mut writer = BufWriter::new(file);
         write_header(&mut writer)?;
+        let written = (MAGIC.len() + size_of::<u16>()) as u64;
         Ok(Self {
             path,
             writer,
             tracker: IdentityTracker::default(),
             pending: Vec::new(),
             pending_ticks: 0,
+            written,
             count: 0,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Size of the file so far, counting what is still in the write
+    /// buffer. It grows a block at a time, not with every tick.
+    fn bytes_written(&self) -> u64 {
+        self.written
     }
 
     /// Encode + buffer one snapshot, flushing a compressed block once
@@ -458,6 +468,7 @@ impl Recorder {
             .map_err(|_| anyhow!("compressed block too large for u32 length prefix"))?;
         self.writer.write_all(&len.to_le_bytes())?;
         self.writer.write_all(&compressed)?;
+        self.written += 4 + u64::from(len);
         self.pending.clear();
         self.pending_ticks = 0;
         Ok(())
@@ -671,6 +682,35 @@ pub fn parse_retention(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
+/// Parse a size like `"500M"`, `"2G"`, `"64K"` or a plain byte count.
+/// Units are powers of 1024 and case doesn't matter; `K`, `KB` and
+/// `KiB` all mean the same.
+pub fn parse_size(s: &str) -> Result<u64> {
+    const EXPECTED: &str = "expected a number, optionally followed by K/M/G/T, e.g. '500M'";
+    let t = s.trim();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(digits);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| anyhow!("invalid size '{s}' -- {EXPECTED}"))?;
+    let unit = unit.trim_start().to_ascii_lowercase();
+    let shift = match unit.as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return Err(anyhow!("invalid size unit '{unit}' in '{s}' -- {EXPECTED}")),
+    };
+    let bytes = n
+        .checked_mul(1 << shift)
+        .ok_or_else(|| anyhow!("size '{s}' is too large"))?;
+    if bytes == 0 {
+        return Err(anyhow!("size must be greater than zero"));
+    }
+    Ok(bytes)
+}
+
 /// Whether `name` is one this recorder gives its chunks
 /// ([`fresh_chunk_path`]): `chunk-*.swr`.
 fn is_chunk_name(name: &std::ffi::OsStr) -> bool {
@@ -678,11 +718,18 @@ fn is_chunk_name(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|n| n.starts_with("chunk-") && n.ends_with(".swr"))
 }
 
+/// One of the recorder's chunk files, as [`list_chunks`] found it.
+struct Chunk {
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+}
+
 /// The recorder's own chunk files in `ring_dir`, oldest first by
 /// mtime. Only regular files named like a chunk count. The type comes
 /// from `symlink_metadata`, so a link or a directory with a chunk's
 /// name is left out, as is any other file someone keeps there.
-fn list_chunks(ring_dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
+fn list_chunks(ring_dir: &Path) -> std::io::Result<Vec<Chunk>> {
     let mut chunks = Vec::new();
     for entry in fs::read_dir(ring_dir)?.filter_map(|e| e.ok()) {
         if !is_chunk_name(&entry.file_name()) {
@@ -696,27 +743,32 @@ fn list_chunks(ring_dir: &Path) -> std::io::Result<Vec<(PathBuf, SystemTime)>> {
             continue;
         }
         if let Ok(mtime) = meta.modified() {
-            chunks.push((path, mtime));
+            let len = meta.len();
+            chunks.push(Chunk { path, mtime, len });
         }
     }
-    chunks.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    chunks.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
     Ok(chunks)
 }
 
-/// Remove chunk files in `ring_dir` whose mtime is older than `keep`.
-/// A chunk's mtime is its last-written time -- roughly when its
-/// newest data was captured, since nothing appends to a chunk again
-/// once it's rotated out. The single most recent chunk is never
-/// removed even if it's individually older than `keep`, so a
-/// recorder that's been paused or a `--keep` shorter than one chunk
-/// can't prune away the only file that exists. Only what
+/// Remove chunk files in `ring_dir` that the limits no longer allow:
+/// first those whose mtime is older than `keep`, then, if what is left
+/// adds up to more than `max_size` bytes, the oldest of the rest until
+/// it fits. A chunk's mtime is its last-written time -- roughly when
+/// its newest data was captured, since nothing appends to a chunk
+/// again once it's rotated out.
+///
+/// `current`, the chunk being written, is never removed, whatever its
+/// age or size: a recorder that's been paused, a `--keep` shorter than
+/// one chunk or a `--max-size` smaller than one can't prune away the
+/// file in use. Its size still counts toward the total. Only what
 /// [`list_chunks`] returns is considered.
 ///
 /// A chunk that can't be removed, or a directory that can't be listed,
 /// is reported on stderr and left for the next pass: a recorder meant
 /// to run for days doesn't end over a file it couldn't delete. Returns
 /// the number of files removed.
-fn prune_chunks(ring_dir: &Path, keep: Duration) -> usize {
+fn prune_chunks(ring_dir: &Path, keep: Duration, max_size: Option<u64>, current: &Path) -> usize {
     let chunks = match list_chunks(ring_dir) {
         Ok(chunks) => chunks,
         Err(e) => {
@@ -731,17 +783,26 @@ fn prune_chunks(ring_dir: &Path, keep: Duration) -> usize {
     let cutoff = SystemTime::now()
         .checked_sub(keep)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let keepable = chunks.len().saturating_sub(1);
+    let mut total: u64 = chunks.iter().map(|c| c.len).sum();
     let mut removed = 0;
-    for (path, mtime) in chunks.into_iter().take(keepable) {
-        if mtime < cutoff {
-            match fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(e) => eprintln!(
-                    "syswatch: could not remove expired chunk {}: {e}",
-                    path.display()
-                ),
+    // Oldest first, so one pass serves both limits: by the time a chunk
+    // is judged on size, everything older is already gone or stuck.
+    for chunk in chunks.iter().filter(|c| c.path != current) {
+        let expired = chunk.mtime < cutoff;
+        let over = max_size.is_some_and(|max| total > max);
+        if !expired && !over {
+            continue;
+        }
+        match fs::remove_file(&chunk.path) {
+            Ok(()) => {
+                total -= chunk.len;
+                removed += 1;
             }
+            Err(e) => eprintln!(
+                "syswatch: could not remove {} chunk {}: {e}",
+                if expired { "expired" } else { "oldest" },
+                chunk.path.display()
+            ),
         }
     }
     removed
@@ -750,7 +811,10 @@ fn prune_chunks(ring_dir: &Path, keep: Duration) -> usize {
 /// Run the unattended recorder: sample on `tick`, write into
 /// rotating chunk files under `ring_dir` (a new one every
 /// `chunk_duration`), and prune chunks older than `keep` each time a
-/// new one starts. Runs until `stop` is set to `true` -- the real
+/// new one starts. With a `max_size`, the ring is also pruned to that
+/// many bytes each time the current chunk grows by a block, and a
+/// chunk is closed early once it reaches half of it, so the limit
+/// still holds when an hour of data alone would pass it. Runs until `stop` is set to `true` -- the real
 /// entry point (`main.rs`) sets that from a SIGINT/SIGTERM/SIGHUP handler;
 /// tests set it directly, no signal handling involved.
 ///
@@ -761,6 +825,7 @@ fn prune_chunks(ring_dir: &Path, keep: Duration) -> usize {
 pub fn run_ring(
     ring_dir: &Path,
     keep: Duration,
+    max_size: Option<u64>,
     chunk_duration: Duration,
     tick: Duration,
     stop: &std::sync::atomic::AtomicBool,
@@ -774,6 +839,10 @@ pub fn run_ring(
     let mut chunk_started = Instant::now();
     let mut chunk_seq: u64 = 0;
     let mut recorded = false;
+    // Size of the current chunk when the ring was last pruned, and
+    // whether that size calls for starting a new one.
+    let mut pruned_at: u64 = 0;
+    let mut chunk_full = false;
     // Poll `stop` at a finer grain than `tick` so a request to stop is
     // noticed promptly even at a slow (e.g. 5s) sample rate, without
     // busy-waiting between samples.
@@ -794,14 +863,20 @@ pub fn run_ring(
                 continue;
             }
 
-            if current.is_none() || now.duration_since(chunk_started) >= chunk_duration {
+            if current.is_none()
+                || chunk_full
+                || now.duration_since(chunk_started) >= chunk_duration
+            {
                 // Dropping the old recorder (if any) flushes its final
                 // block before the new one is created.
                 current = None;
-                current = Some(Recorder::create(fresh_chunk_path(ring_dir, chunk_seq))?);
+                let rec = Recorder::create(fresh_chunk_path(ring_dir, chunk_seq))?;
                 chunk_seq += 1;
                 chunk_started = now;
-                prune_chunks(ring_dir, keep);
+                chunk_full = false;
+                pruned_at = rec.bytes_written();
+                prune_chunks(ring_dir, keep, max_size, rec.path());
+                current = Some(rec);
             }
 
             if chunk_seq == 1 && !recorded {
@@ -819,6 +894,16 @@ pub fn run_ring(
                 if let Err(e) = rec.push(&snap) {
                     eprintln!("syswatch: recording write failed: {e}");
                 }
+                // The file only grows when a block is written out, so
+                // that is when the ring's total can pass the limit.
+                if let Some(max) = max_size {
+                    let written = rec.bytes_written();
+                    if written != pruned_at {
+                        pruned_at = written;
+                        prune_chunks(ring_dir, keep, max_size, rec.path());
+                        chunk_full = written >= max / 2;
+                    }
+                }
             }
             next_sample = now + tick;
         }
@@ -828,7 +913,12 @@ pub fn run_ring(
     // Explicit drop (rather than relying on scope end) so the final
     // flush happens before `run_ring` returns, whether it's returning
     // Ok (stop was requested) or Err (a chunk-rotation failure).
-    drop(current);
+    let last = current.take().map(|rec| rec.path().to_path_buf());
+    // That flush wrote a last, partial block. Leave the ring within
+    // its size limit at rest too.
+    if let (Some(_), Some(last)) = (max_size, last) {
+        prune_chunks(ring_dir, keep, max_size, &last);
+    }
     result
 }
 
@@ -878,7 +968,7 @@ mod tests {
             let (ring, stop) = (ring.clone(), stop.clone());
             std::thread::spawn(move || {
                 let hour = Duration::from_secs(3600);
-                run_ring(&ring, hour, hour, Duration::from_millis(100), &stop)
+                run_ring(&ring, hour, None, hour, Duration::from_millis(100), &stop)
             })
         };
         // Send loopback traffic until the first chunk appears, then a
@@ -1282,7 +1372,8 @@ mod tests {
         // Not a .swr file -- must survive regardless of age.
         touch_chunk(dir.path(), "notes.txt", Duration::from_secs(3600 * 100));
 
-        let removed = prune_chunks(dir.path(), Duration::from_secs(3600 * 24));
+        let current = dir.path().join("chunk-new.swr");
+        let removed = prune_chunks(dir.path(), Duration::from_secs(3600 * 24), None, &current);
         assert_eq!(removed, 1);
         let remaining: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -1295,19 +1386,181 @@ mod tests {
     }
 
     #[test]
-    fn prune_chunks_never_removes_the_last_survivor() {
-        // A single ancient chunk -- e.g. a recorder that's been paused,
-        // or a --keep shorter than one chunk_duration -- must not be
-        // pruned away to zero files.
+    fn prune_chunks_never_removes_the_current_chunk() {
+        // The chunk being written, however old -- e.g. a recorder
+        // that's been paused, or a --keep shorter than one
+        // chunk_duration -- must not be pruned away.
         let dir = tempfile::tempdir().unwrap();
         touch_chunk(
             dir.path(),
             "chunk-only.swr",
             Duration::from_secs(3600 * 1000),
         );
-        let removed = prune_chunks(dir.path(), Duration::from_secs(1));
+        let current = dir.path().join("chunk-only.swr");
+        let removed = prune_chunks(dir.path(), Duration::from_secs(1), Some(1), &current);
         assert_eq!(removed, 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    fn sized_chunk(dir: &Path, name: &str, age: Duration, len: usize) {
+        touch_chunk(dir, name, age);
+        let path = dir.join(name);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, vec![0u8; len]).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn prune_chunks_removes_the_oldest_until_the_ring_fits_max_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        // Names sort the other way from ages: order comes from mtime.
+        sized_chunk(dir.path(), "chunk-d.swr", hour * 4, 100);
+        sized_chunk(dir.path(), "chunk-c.swr", hour * 3, 100);
+        sized_chunk(dir.path(), "chunk-b.swr", hour * 2, 100);
+        sized_chunk(dir.path(), "chunk-a.swr", hour, 100);
+        sized_chunk(dir.path(), "chunk-now.swr", Duration::ZERO, 50);
+        // A file that isn't a chunk doesn't count toward the total.
+        sized_chunk(dir.path(), "notes.swr", hour * 5, 10_000);
+        let current = dir.path().join("chunk-now.swr");
+        let keep = hour * 100;
+
+        // 450 bytes of chunks: within 450, nothing goes.
+        assert_eq!(prune_chunks(dir.path(), keep, Some(450), &current), 0);
+        // 449: the oldest alone brings it to 350.
+        assert_eq!(prune_chunks(dir.path(), keep, Some(449), &current), 1);
+        assert!(!dir.path().join("chunk-d.swr").exists());
+        // 200: two more go, leaving 100 + 50.
+        assert_eq!(prune_chunks(dir.path(), keep, Some(200), &current), 2);
+        assert_eq!(
+            names_in(dir.path()),
+            ["chunk-a.swr", "chunk-now.swr", "notes.swr"]
+        );
+        // No limit: size is ignored.
+        assert_eq!(prune_chunks(dir.path(), keep, None, &current), 0);
+    }
+
+    #[test]
+    fn prune_chunks_keeps_the_current_chunk_even_when_it_alone_exceeds_max_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        sized_chunk(dir.path(), "chunk-old.swr", hour, 100);
+        // The current chunk needn't be the newest by mtime.
+        sized_chunk(dir.path(), "chunk-current.swr", hour / 2, 1000);
+        sized_chunk(dir.path(), "chunk-other.swr", Duration::ZERO, 100);
+        let current = dir.path().join("chunk-current.swr");
+
+        assert_eq!(prune_chunks(dir.path(), hour * 100, Some(500), &current), 2);
+        assert_eq!(names_in(dir.path()), ["chunk-current.swr"]);
+    }
+
+    #[test]
+    fn prune_chunks_applies_age_and_size_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        sized_chunk(dir.path(), "chunk-1.swr", hour * 30, 100);
+        sized_chunk(dir.path(), "chunk-2.swr", hour * 3, 100);
+        sized_chunk(dir.path(), "chunk-3.swr", hour * 2, 100);
+        sized_chunk(dir.path(), "chunk-4.swr", Duration::ZERO, 100);
+        let current = dir.path().join("chunk-4.swr");
+
+        // chunk-1 is past --keep; chunk-2 goes to fit 250 bytes.
+        assert_eq!(prune_chunks(dir.path(), hour * 24, Some(250), &current), 2);
+        assert_eq!(names_in(dir.path()), ["chunk-3.swr", "chunk-4.swr"]);
+    }
+
+    #[test]
+    fn parse_size_accepts_byte_counts_and_binary_suffixes() {
+        assert_eq!(parse_size("1").unwrap(), 1);
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("64K").unwrap(), 64 << 10);
+        assert_eq!(parse_size("500M").unwrap(), 500 << 20);
+        assert_eq!(parse_size("2G").unwrap(), 2 << 30);
+        assert_eq!(parse_size("1T").unwrap(), 1 << 40);
+        assert_eq!(parse_size("2g").unwrap(), 2 << 30);
+        assert_eq!(parse_size("2GB").unwrap(), 2 << 30);
+        assert_eq!(parse_size("2GiB").unwrap(), 2 << 30);
+        assert_eq!(parse_size(" 10 MB ").unwrap(), 10 << 20);
+        assert_eq!(parse_size("512b").unwrap(), 512);
+        assert_eq!(parse_size("16777215T").unwrap(), 16_777_215 << 40);
+    }
+
+    #[test]
+    fn parse_size_rejects_what_is_not_a_size() {
+        for bad in [
+            "", " ", "M", "abc", "-1", "-5M", "+5M", "1.5G", "5X", "5MM", "5 M B", "0x10", "1e3",
+            "5M5", "٥M",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad:?} parsed");
+        }
+        assert!(parse_size("0").unwrap_err().to_string().contains("zero"));
+        assert!(parse_size("0G").unwrap_err().to_string().contains("zero"));
+        let huge = parse_size("16777216T").unwrap_err().to_string();
+        assert!(huge.contains("too large"), "{huge}");
+        let huge = parse_size("99999999999999999999").unwrap_err().to_string();
+        assert!(huge.contains("invalid size"), "{huge}");
+        let unit = parse_size("5X").unwrap_err().to_string();
+        assert!(unit.contains("unit 'x'") && unit.contains("500M"), "{unit}");
+    }
+
+    /// Fills each tick with processes whose command lines don't compress,
+    /// so a block is tens of KiB whatever machine the test runs on.
+    fn bulky_snap(secs: u64) -> Snapshot {
+        let mut snap = snap_at(secs);
+        let mut seed = secs.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        snap.procs = (0..8)
+            .map(|i| {
+                let mut p = proc(1000 + i, "bulky", 1.0);
+                p.start_time = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+                p.cmd = (0..2000)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        char::from(b'!' + (seed % 90) as u8)
+                    })
+                    .collect();
+                p
+            })
+            .collect();
+        snap
+    }
+
+    #[test]
+    fn recorder_counts_the_bytes_it_has_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counted.swr");
+        let mut rec = Recorder::create(path.clone()).unwrap();
+        assert_eq!(rec.bytes_written(), 6);
+        for i in 0..BLOCK_TICKS as u64 - 1 {
+            rec.push(&bulky_snap(i)).unwrap();
+        }
+        assert_eq!(rec.bytes_written(), 6, "nothing is written mid-block");
+        rec.push(&bulky_snap(99)).unwrap();
+        let one_block = rec.bytes_written();
+        assert!(one_block > 6);
+        rec.push(&bulky_snap(100)).unwrap();
+        drop(rec);
+        assert!(fs::metadata(&path).unwrap().len() > one_block);
+
+        let path = dir.path().join("whole-blocks.swr");
+        let mut rec = Recorder::create(path.clone()).unwrap();
+        for i in 0..2 * BLOCK_TICKS as u64 {
+            rec.push(&bulky_snap(i)).unwrap();
+        }
+        let counted = rec.bytes_written();
+        drop(rec);
+        assert_eq!(fs::metadata(&path).unwrap().len(), counted);
     }
 
     #[test]
@@ -1334,7 +1587,11 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(prune_chunks(dir.path(), Duration::from_secs(3600)), 1);
+        let current = dir.path().join("chunk-new.swr");
+        assert_eq!(
+            prune_chunks(dir.path(), Duration::from_secs(3600), Some(1), &current),
+            1
+        );
 
         let mut remaining: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -1363,7 +1620,15 @@ mod tests {
     fn prune_chunks_reports_nothing_removed_for_a_ring_it_cannot_list() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone");
-        assert_eq!(prune_chunks(&gone, Duration::from_secs(1)), 0);
+        assert_eq!(
+            prune_chunks(
+                &gone,
+                Duration::from_secs(1),
+                Some(1),
+                &gone.join("chunk-a.swr")
+            ),
+            0
+        );
     }
 
     /// Removing a file needs write access to its directory, so a
@@ -1382,13 +1647,14 @@ mod tests {
         touch_chunk(dir.path(), "chunk-b.swr", Duration::from_secs(3600 * 20));
         touch_chunk(dir.path(), "chunk-c.swr", Duration::from_secs(60));
         let keep = Duration::from_secs(3600);
+        let current = dir.path().join("chunk-c.swr");
 
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-        assert_eq!(prune_chunks(dir.path(), keep), 0);
+        assert_eq!(prune_chunks(dir.path(), keep, None, &current), 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(prune_chunks(dir.path(), keep), 2);
+        assert_eq!(prune_chunks(dir.path(), keep, None, &current), 2);
         assert!(dir.path().join("chunk-c.swr").exists());
     }
 
@@ -1414,6 +1680,7 @@ mod tests {
                 run_ring(
                     &ring_dir,
                     Duration::from_millis(100),
+                    None,
                     Duration::from_millis(60),
                     Duration::from_millis(20),
                     &stop,
@@ -1528,7 +1795,7 @@ mod tests {
 
         let handle = std::thread::spawn({
             let ring_dir = ring_dir.clone();
-            move || run_ring(&ring_dir, keep, chunk_duration, tick, &stop)
+            move || run_ring(&ring_dir, keep, None, chunk_duration, tick, &stop)
         });
 
         wait_for_first_chunk(&ring_dir);
@@ -1589,6 +1856,7 @@ mod tests {
                 run_ring(
                     &ring_dir,
                     Duration::from_secs(3600),
+                    None,
                     Duration::from_secs(3600),
                     Duration::from_millis(15),
                     &stop,
@@ -1613,6 +1881,58 @@ mod tests {
         assert!(!snaps.is_empty(), "final chunk was not flushed on stop");
     }
 
+    #[test]
+    fn ring_recorder_closes_a_chunk_early_and_prunes_to_max_size() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ring_dir = dir.path().to_path_buf();
+        fs::write(ring_dir.join("notes.swr"), vec![0u8; 4096]).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        // An hour per chunk and an hour of retention, so only the size
+        // limit can rotate or prune. Any block is over half of 64
+        // bytes, so each one closes its chunk.
+        let handle = std::thread::spawn({
+            let (ring_dir, stop) = (ring_dir.clone(), Arc::clone(&stop));
+            move || {
+                run_ring(
+                    &ring_dir,
+                    Duration::from_secs(3600),
+                    Some(64),
+                    Duration::from_secs(3600),
+                    Duration::from_millis(10),
+                    &stop,
+                )
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut seen = std::collections::HashSet::new();
+        while seen.len() < 3 {
+            assert!(Instant::now() < deadline, "no chunk was closed for size");
+            assert!(!handle.is_finished(), "the recorder ended early");
+            let now: Vec<_> = list_chunks(&ring_dir)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.path)
+                .collect();
+            // The chunk being written, and for a moment the one just
+            // closed, before the prune that follows its replacement.
+            assert!(now.len() <= 2, "ring holds {now:?}");
+            seen.extend(now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap().unwrap();
+
+        // Pruned once more after the final flush, so nothing closed
+        // just before the stop is left over.
+        let left = list_chunks(&ring_dir).unwrap();
+        assert_eq!(left.len(), 1, "only the chunk in use is kept");
+        assert!(!read(&left[0].path).unwrap().is_empty());
+        assert!(ring_dir.join("notes.swr").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn ring_directory_and_chunks_are_owner_only() {
@@ -1633,6 +1953,7 @@ mod tests {
                 run_ring(
                     &ring_dir,
                     Duration::from_secs(3600),
+                    None,
                     Duration::from_secs(3600),
                     Duration::from_millis(15),
                     &stop,

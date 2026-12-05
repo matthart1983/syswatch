@@ -97,8 +97,47 @@ fn narrow_dir(dir: &Path, uid: u32) {
     }
 }
 
+/// Open `path` for reading only if it is a regular file. An ordinary open of
+/// a FIFO waits until something writes to it, and a device such as
+/// `/dev/zero` never runs out, so on Unix the open does not wait
+/// (`O_NONBLOCK`, which changes nothing for a regular file) and anything
+/// but a regular file is an error straight away.
+///
+/// A symlink is followed. Both callers open a path the user chose, the
+/// config and a recording to read back, and either may be a link into a
+/// dotfiles repository or onto another disk. What the link leads to still
+/// has to be a regular file.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// More than a `config.toml` written by hand would hold.
+pub const MAX_CONFIG_BYTES: u64 = 4 << 20;
+
+/// The whole of `file` as text, or an error once it runs past `limit` bytes.
+pub fn read_limited(file: File, limit: u64) -> io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::other(format!("over the {limit} byte limit")));
+    }
+    Ok(text)
+}
+
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -188,5 +227,90 @@ mod tests {
 
         create_dir_all(&link).unwrap();
         assert_eq!(mode(&target), 0o755);
+    }
+
+    /// Run `f` on another thread and return its result, or fail if it has
+    /// not finished within a few seconds.
+    pub(crate) fn within_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the call did not return within 5 seconds")
+    }
+
+    pub(crate) fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a NUL-terminated string that outlives the call.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn open_regular_reads_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "tick_ms = 250\n").unwrap();
+        let file = open_regular(&path).unwrap();
+        assert_eq!(read_limited(file, 64).unwrap(), "tick_ms = 250\n");
+    }
+
+    #[test]
+    fn open_regular_follows_a_symlink_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "x").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(read_limited(open_regular(&link).unwrap(), 64).unwrap(), "x");
+    }
+
+    #[test]
+    fn open_regular_refuses_a_fifo_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        make_fifo(&path);
+        let err = within_seconds(move || open_regular(&path)).unwrap_err();
+        assert_eq!(err.to_string(), "not a regular file");
+    }
+
+    #[test]
+    fn open_regular_refuses_a_device_and_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert!(open_regular(&link).is_err());
+        assert!(open_regular(dir.path()).is_err());
+    }
+
+    #[test]
+    fn open_regular_reports_a_missing_file_as_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = open_regular(&dir.path().join("absent")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn read_limited_stops_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.toml");
+        std::fs::write(&path, vec![b'a'; 65]).unwrap();
+        assert_eq!(
+            read_limited(File::open(&path).unwrap(), 65).unwrap().len(),
+            65
+        );
+        let err = read_limited(File::open(&path).unwrap(), 64).unwrap_err();
+        assert_eq!(err.to_string(), "over the 64 byte limit");
+    }
+
+    #[test]
+    fn a_fifo_given_as_a_recording_is_an_error_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.swr");
+        make_fifo(&path);
+        let err = within_seconds(move || crate::recording::count(&path)).unwrap_err();
+        assert_eq!(err.to_string(), "not a regular file");
     }
 }

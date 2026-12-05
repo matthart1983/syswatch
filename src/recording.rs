@@ -469,7 +469,7 @@ pub struct RecordingReader {
 
 impl RecordingReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = crate::owner_only::open_regular(path)?;
         let mut reader = BufReader::new(file);
         read_header(&mut reader)?;
         Ok(Self {

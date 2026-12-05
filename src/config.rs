@@ -6,7 +6,6 @@
 //! hand-corrupted config file never blocks startup.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Allowed range for `tick_ms`, enforced on load, in the settings editor,
@@ -69,8 +68,27 @@ impl SyswatchConfig {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        let Ok(contents) = fs::read_to_string(&path) else {
-            return Self::default();
+        Self::load_from(&path)
+    }
+
+    /// [`load`](Self::load) from `path`. Only a regular file of at most
+    /// [`MAX_CONFIG_BYTES`](crate::owner_only::MAX_CONFIG_BYTES) is read,
+    /// so a FIFO or a device there cannot hold up startup. A file that is
+    /// there but cannot be used is named on stderr, and is left as it is.
+    fn load_from(path: &Path) -> Self {
+        let contents = match crate::owner_only::open_regular(path).and_then(|file| {
+            crate::owner_only::read_limited(file, crate::owner_only::MAX_CONFIG_BYTES)
+        }) {
+            Ok(contents) => contents,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "syswatch: could not read config {}: {e}; using defaults",
+                        crate::display_path::display_path(path)
+                    );
+                }
+                return Self::default();
+            }
         };
         let mut cfg: Self = toml::from_str(&contents).unwrap_or_default();
         cfg.validate();
@@ -121,6 +139,7 @@ impl SyswatchConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn defaults_are_stable() {
@@ -230,5 +249,53 @@ mod tests {
         assert_eq!(parsed.theme, default.theme);
         assert_eq!(parsed.graph_style, default.graph_style);
         assert_eq!(parsed.tick_ms, default.tick_ms);
+    }
+
+    #[test]
+    fn load_reads_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "theme = \"nord\"\ntick_ms = 250\n").unwrap();
+        let cfg = SyswatchConfig::load_from(&path);
+        assert_eq!(cfg.theme, "nord");
+        assert_eq!(cfg.tick_ms, 250);
+    }
+
+    #[test]
+    fn load_of_a_missing_file_is_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SyswatchConfig::load_from(&dir.path().join("config.toml"));
+        assert_eq!(cfg.tick_ms, SyswatchConfig::default().tick_ms);
+    }
+
+    #[test]
+    fn load_of_an_oversized_file_is_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut text = String::from("tick_ms = 250\n");
+        let filler = "# filler line to pad the file out\n";
+        while text.len() as u64 <= crate::owner_only::MAX_CONFIG_BYTES {
+            text.push_str(filler);
+        }
+        fs::write(&path, &text).unwrap();
+        let cfg = SyswatchConfig::load_from(&path);
+        assert_eq!(cfg.tick_ms, SyswatchConfig::default().tick_ms);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_of_a_fifo_returns_the_defaults_at_once_and_save_leaves_it() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        crate::owner_only::tests::make_fifo(&path);
+
+        let load_path = path.clone();
+        let cfg =
+            crate::owner_only::tests::within_seconds(move || SyswatchConfig::load_from(&load_path));
+        assert_eq!(cfg.tick_ms, SyswatchConfig::default().tick_ms);
+
+        assert!(cfg.save_to(&path).is_err());
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
     }
 }

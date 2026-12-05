@@ -466,6 +466,9 @@ pub enum LiveState {
     /// Replay mode — `--replay path.swr` was passed. No live data,
     /// the scrubber walks recorded snapshots.
     Replay,
+    /// The collector thread has ended, so what is on screen is the last
+    /// sample it took and no newer one is coming.
+    Stalled,
 }
 
 /// Which of the top-level views is rendering.
@@ -606,6 +609,10 @@ pub struct App {
     /// True when the app was launched with --replay; suppresses live
     /// collection and changes the LiveState badge.
     pub replay_mode: bool,
+
+    /// True once the collector thread has ended while the session is still
+    /// up. The data on screen stops being live from then on.
+    pub collector_stalled: bool,
 }
 
 impl App {
@@ -628,6 +635,9 @@ impl App {
     pub fn live_state(&self) -> LiveState {
         if self.replay_mode {
             return LiveState::Replay;
+        }
+        if self.collector_stalled {
+            return LiveState::Stalled;
         }
         if self.scrub_offset > 0 {
             LiveState::Scrub
@@ -677,6 +687,7 @@ impl App {
             filter_active: None,
             recorder: None,
             replay_mode: false,
+            collector_stalled: false,
         }
     }
 
@@ -1395,6 +1406,13 @@ pub fn run(opts: Options) -> Result<()> {
                 app.snap = Some(s);
                 needs_draw = true;
             }
+
+            // Checked after the drain, so the thread's last sample is on
+            // screen before the badge says there will be no more.
+            if !app.collector_stalled && c.stopped() {
+                app.collector_stalled = true;
+                needs_draw = true;
+            }
             // Replay mode: nothing to sample, the History ring is
             // pre-populated and the scrubber drives displayed_snap.
         }
@@ -1452,6 +1470,12 @@ pub fn run(opts: Options) -> Result<()> {
         (res, _) => res,
     };
     res?;
+    if app.collector_stalled {
+        anyhow::bail!(
+            "live data stopped during the session: {}",
+            tty::background_panic().unwrap_or("the collector thread ended")
+        );
+    }
     Ok(())
 }
 

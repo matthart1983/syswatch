@@ -4,6 +4,9 @@
 //! Ctrl-C typed at the keyboard used to; SIGTERM, SIGINT, SIGHUP and a
 //! panic ended the process with the terminal still raw.
 //!
+//! The collector tests end the collector thread under a running TUI, which
+//! must then stop presenting its last sample as live.
+//!
 //! There is no `[lib]` target, so these tests drive the built binary. The
 //! panics are asked for through `SYSWATCH_DEBUG_PANIC`, which only debug
 //! builds read, so those tests are compiled for debug builds only.
@@ -114,6 +117,7 @@ struct Pty {
     chunks: Receiver<Vec<u8>>,
     output: String,
     before: libc::termios,
+    cols: u16,
 }
 
 impl Pty {
@@ -163,6 +167,7 @@ impl Pty {
             chunks,
             output: String::new(),
             before,
+            cols: Self::COLS,
         }
     }
 
@@ -191,6 +196,36 @@ impl Pty {
                 .is_some_and(|at| out[at..].contains(HIDE_CURSOR))
         });
         assert!(drawn, "no first frame: {:?}", self.output);
+    }
+
+    /// Wait for `text` to be drawn. A frame only rewrites the cells that
+    /// changed, which can split a word between two cursor moves, so the
+    /// terminal is resized now and then: that redraws every cell.
+    fn wait_for_text(&mut self, text: &str) {
+        let deadline = Instant::now() + START_DEADLINE;
+        while !self.read_until(Duration::from_millis(500), |out| out.contains(text)) {
+            assert!(
+                Instant::now() < deadline,
+                "{text:?} never drawn: {:?}",
+                self.tail()
+            );
+            self.cols = if self.cols == Self::COLS {
+                Self::COLS - 1
+            } else {
+                Self::COLS
+            };
+            let size = libc::winsize {
+                ws_row: Self::ROWS,
+                ws_col: self.cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCSWINSZ reads the winsize it is given.
+            unsafe {
+                libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size);
+            }
+            self.signal(libc::SIGWINCH);
+        }
     }
 
     fn signal(&self, sig: libc::c_int) {
@@ -515,5 +550,70 @@ fn a_ui_panic_restores_the_terminal_before_its_report() {
         assert!(at(LEAVE) < report, "{tail:?}");
         assert!(at(SHOW_CURSOR) < report, "{tail:?}");
         pty.assert_restored();
+    }
+}
+
+/// A collector thread that ends leaves the UI with its last sample and no
+/// newer one coming. The header kept saying `LIVE` over it, and the panic
+/// report was written across the frame.
+#[cfg(debug_assertions)]
+#[test]
+fn a_collector_panic_turns_the_live_badge_to_stalled() {
+    let home = Home::new();
+    let trigger = home.path().join("panic-now");
+    let mut cmd = home.command();
+    cmd.args(["--tick", "100"]).env(
+        "SYSWATCH_DEBUG_PANIC",
+        format!("collector:{}", trigger.display()),
+    );
+    let mut pty = Pty::spawn(cmd);
+    pty.wait_for_first_frame();
+    pty.wait_for_text("LIVE");
+    assert!(!pty.output.contains("STALLED"), "{:?}", pty.tail());
+    fs::write(&trigger, b"").unwrap();
+    pty.wait_for_text("STALLED");
+
+    // The session stays up and answers keys; quitting names the reason
+    // on the restored terminal and exits 1.
+    assert!(pty.child.try_wait().unwrap().is_none());
+    pty.type_keys(b"q");
+    let status = pty.wait();
+    assert_eq!(status.code(), Some(1), "{status}: {:?}", pty.tail());
+    pty.assert_restored();
+    let said = "debug panic requested at collector";
+    let rest = pty.after_restore();
+    assert!(rest.contains("live data stopped"), "{rest:?}");
+    assert!(rest.contains("syswatch-collector"), "{rest:?}");
+    assert!(rest.contains(said), "{rest:?}");
+    // Not written over the frame while the TUI was up.
+    let tail = pty.tail();
+    assert!(tail.find(said) > tail.find(LEAVE), "{tail:?}");
+}
+
+/// Lite and Dense have no `LIVE` badge to change, so they gain a marker.
+#[cfg(debug_assertions)]
+#[test]
+fn lite_and_dense_mark_a_stopped_collector() {
+    for view in ["--lite", "--dense"] {
+        let home = Home::new();
+        let trigger = home.path().join("panic-now");
+        let mut cmd = home.command();
+        cmd.args(["--tick", "100", view]).env(
+            "SYSWATCH_DEBUG_PANIC",
+            format!("collector:{}", trigger.display()),
+        );
+        let mut pty = Pty::spawn(cmd);
+        pty.wait_for_first_frame();
+        assert!(!pty.output.contains("STALLED"), "{view}: {:?}", pty.tail());
+        fs::write(&trigger, b"").unwrap();
+        pty.wait_for_text("STALLED");
+        // A stop signal still ends the session cleanly, and the reason
+        // is still given.
+        pty.signal(libc::SIGTERM);
+        let status = pty.wait();
+        assert_eq!(status.code(), Some(1), "{view}: {status}");
+        pty.assert_restored();
+        let rest = pty.after_restore();
+        assert!(rest.contains("live data stopped"), "{view}: {rest:?}");
     }
 }

@@ -1049,8 +1049,20 @@ fn render_header(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: 
     let up = format!(" · up {}", fmt_uptime(snap.host.uptime_secs));
     put(f, x, y, &up, Style::default().fg(p::text_muted()), end);
 
-    // The right side carries one thing. Paused wins, then an alert reason,
-    // then the load average.
+    // The right side carries one thing. A stopped collector wins, then
+    // paused, then an alert reason, then the load average.
+    if app.live_state() == crate::app::LiveState::Stalled {
+        put_right(
+            f,
+            end,
+            y,
+            "◆ STALLED",
+            Style::default()
+                .fg(p::status_error())
+                .add_modifier(Modifier::BOLD),
+        );
+        return;
+    }
     if paused {
         put_right(
             f,

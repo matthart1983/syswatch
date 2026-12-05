@@ -515,7 +515,11 @@ fn cpu_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
         return;
     }
     let up = fmt_uptime(snap.host.uptime_secs);
-    let right = format!("syswatch  {}  up {}", snap.host.hostname, up);
+    let stalled = match app.live_state() {
+        crate::app::LiveState::Stalled => "STALLED  ",
+        _ => "",
+    };
+    let right = format!("{stalled}syswatch  {}  up {}", snap.host.hostname, up);
     let cores = snap.cpu.per_core.len();
     let sub = if cores > 0 {
         format!("{} · {} cores", trim_cpu_model(&snap.host.cpu_model), cores)

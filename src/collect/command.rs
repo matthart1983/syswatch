@@ -22,7 +22,12 @@ pub const PERIODIC_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Run `program` with `args`, capturing stdout. Returns `None` if the
+/// Where helpers are looked up when the effective uid is 0.
+#[cfg(unix)]
+const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Run `program` with `args`, capturing stdout. Bytes that are not UTF-8
+/// come back as U+FFFD and the rest of the output is kept. Returns `None` if the
 /// program cannot be spawned, exits with an error we cannot read, or
 /// outlives `timeout` (in which case it is killed and reaped).
 ///
@@ -31,8 +36,19 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// after `sh` is killed) keeps the write end open, and joining would
 /// wait for it. The reader exits on its own once the pipe closes.
 pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    // The parsers compare untranslated words (`active`, `ESTAB`), so every
+    // helper runs in the C locale whatever the session's is.
+    command.env("LC_ALL", "C");
+    // With root's privileges the helpers come from the system directories
+    // only, not from wherever the inherited PATH points first. The same
+    // PATH is what the program name is looked up in.
+    #[cfg(unix)]
+    if crate::owner_only::effective_uid() == 0 {
+        command.env("PATH", ROOT_PATH);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -41,9 +57,12 @@ pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Opti
 
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
+        // Bytes, not `read_to_string`: that returns nothing at all when
+        // any byte is not UTF-8, and one process name is enough for that.
+        // Whatever arrived before a read error is kept.
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
     });
 
     let started = Instant::now();
@@ -113,5 +132,35 @@ mod tests {
             "took {:?}, the child was not killed",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_invalid_utf8_keeps_the_valid_parts() {
+        let out = run_with_timeout(
+            "sh",
+            &["-c", r"printf 'one\n\377\376bad\nthree\n'"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(out, "one\n\u{fffd}\u{fffd}bad\nthree\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helpers_run_in_the_c_locale() {
+        let out = run_with_timeout("sh", &["-c", "echo $LC_ALL"], Duration::from_secs(5));
+        assert_eq!(out.as_deref().map(str::trim), Some("C"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_fixed_only_for_root() {
+        let out = run_with_timeout("sh", &["-c", "echo $PATH"], Duration::from_secs(5)).unwrap();
+        if crate::owner_only::effective_uid() == 0 {
+            assert_eq!(out.trim(), ROOT_PATH);
+        } else {
+            assert_eq!(out.trim(), std::env::var("PATH").unwrap_or_default());
+        }
     }
 }

@@ -424,13 +424,12 @@ fn parse_ss_connections(text: &str) -> Vec<ConnectionDetail> {
         // Find the `users:` field by prefix rather than positional index.
         // ss's column layout varies — kernels without `users:` (non-root),
         // distributions that surface extra fields, and ipv6 with bracketed
-        // addresses can all shift the column offset. Prefix search survives
-        // any column drift since the `users:` token is unambiguous.
-        let (pid, process_name) = cols
-            .iter()
-            .find(|t| t.starts_with("users:"))
-            .map(|field| parse_ss_process(field))
-            .unwrap_or((None, None));
+        // addresses can all shift the column offset. It is taken from the
+        // line, not from `cols`, and runs to the end of the line: ss prints
+        // process names as they are, and a name may hold spaces.
+        let (pid, process_name) = ss_users_field(line)
+            .and_then(|field| parse_ss_users(field).into_iter().next())
+            .map_or((None, None), |(pid, name)| (Some(pid), Some(name)));
 
         connections.push(ConnectionDetail {
             protocol,
@@ -459,15 +458,97 @@ fn parse_ss_rtt_us(line: &str) -> Option<f64> {
     None
 }
 
+/// The `users:(...)` field of an `ss` row with everything after it, or
+/// `None` when the row has none. The field starts at the first
+/// whitespace-separated token that begins `users:(`. The columns before it
+/// are counters and addresses, which cannot hold that text.
 #[cfg(any(target_os = "linux", test))]
-fn parse_ss_process(field: &str) -> (Option<u32>, Option<String>) {
-    let name = field.split('"').nth(1).map(|s| s.to_string());
-    let pid = field
-        .split("pid=")
-        .nth(1)
-        .and_then(|s| s.split(',').next())
-        .and_then(|s| s.parse().ok());
-    (pid, name)
+fn ss_users_field(line: &str) -> Option<&str> {
+    const START: &str = "users:(";
+    let mut from = 0;
+    while let Some(found) = line[from..].find(START) {
+        let at = from + found;
+        if line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+        {
+            return Some(&line[at..]);
+        }
+        from = at + START.len();
+    }
+    None
+}
+
+/// Every `("name",pid=N,fd=M)` entry of a `users:(...)` field, in the order
+/// `ss` lists them.
+///
+/// `ss` prints the name unescaped, so it may hold quotes, commas, brackets,
+/// spaces or the text `pid=`. The entries are therefore read from the right:
+/// the field ends with the last entry's `",pid=N,fd=M)`, which `ss` wrote
+/// after the name, and each entry's pid is the last `",pid=` before its
+/// closing `,fd=M)`. A name is whatever lies between its `("` and that
+/// point. Text that does not fit the shape ends the walk, and the entries
+/// found so far, the ones to its right, are returned.
+///
+/// One case is still read wrongly: a name that itself holds a whole entry
+/// ending and the start of the next, `",pid=N,fd=M),("`. That is 16 bytes
+/// at the least, one more than a Linux process name can be.
+#[cfg(any(target_os = "linux", test))]
+fn parse_ss_users(field: &str) -> Vec<(u32, String)> {
+    let mut entries = Vec::new();
+    let Some(list) = field.strip_prefix("users:(") else {
+        return entries;
+    };
+    // The list closes at the last `))` on the line: one bracket for the
+    // final entry and one for the list.
+    let Some(end) = list.rfind("))") else {
+        return entries;
+    };
+    let mut rest = &list[..=end];
+
+    while !rest.is_empty() {
+        // `rest` ends with an entry: `("name",pid=N,fd=M)`.
+        let Some(body) = rest.strip_suffix(')') else {
+            break;
+        };
+        let Some((before_fd, fd)) = body.rsplit_once(",fd=") else {
+            break;
+        };
+        if !is_decimal(fd) {
+            break;
+        }
+        let Some((before_pid, pid)) = before_fd.rsplit_once("\",pid=") else {
+            break;
+        };
+        let Some(pid) = Some(pid)
+            .filter(|p| is_decimal(p))
+            .and_then(|p| p.parse().ok())
+        else {
+            break;
+        };
+        // `before_pid` is the earlier entries, then `("` and this name.
+        match before_pid.rfind("),(\"") {
+            Some(split) => {
+                entries.push((pid, before_pid[split + 4..].to_string()));
+                rest = &before_pid[..=split];
+            }
+            None => {
+                if let Some(name) = before_pid.strip_prefix("(\"") {
+                    entries.push((pid, name.to_string()));
+                }
+                break;
+            }
+        }
+    }
+
+    entries.reverse();
+    entries
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(target_os = "macos")]
@@ -823,6 +904,130 @@ udp   UNCONN 0      0      0.0.0.0:5353        0.0.0.0:*           users:((\"mDN
         assert_eq!(conns[0].state, "UNCONN");
         assert_eq!(conns[0].pid, Some(200));
         assert_eq!(conns[0].kernel_rtt_us, None);
+    }
+
+    fn ss_row(users: &str) -> String {
+        format!(
+            "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
+             tcp   LISTEN 0     1      127.0.0.1:40001 0.0.0.0:* {users}\n"
+        )
+    }
+
+    fn ss_first_user(users: &str) -> (Option<u32>, Option<String>) {
+        let conns = parse_ss_connections(&ss_row(users));
+        assert_eq!(conns.len(), 1, "{users}");
+        assert_eq!(conns[0].local_addr, "127.0.0.1:40001");
+        (conns[0].pid, conns[0].process_name.clone())
+    }
+
+    #[test]
+    fn ss_users_name_with_spaces() {
+        assert_eq!(
+            ss_first_user(r#"users:(("a b c",pid=4321,fd=3))"#),
+            (Some(4321), Some("a b c".into()))
+        );
+        assert_eq!(
+            ss_first_user(r#"users:(("Web Content",pid=77,fd=120))"#),
+            (Some(77), Some("Web Content".into()))
+        );
+    }
+
+    #[test]
+    fn ss_users_name_with_quotes_commas_and_brackets() {
+        assert_eq!(
+            ss_first_user(r#"users:(("a"b",(c))",pid=88,fd=4))"#),
+            (Some(88), Some(r#"a"b",(c))"#.into()))
+        );
+    }
+
+    #[test]
+    fn ss_users_name_holding_pid_text_keeps_the_real_pid() {
+        // What ss prints for a process named `x",pid=1,fd=0`.
+        assert_eq!(
+            ss_first_user(r#"users:(("x",pid=1,fd=0",pid=4321,fd=3))"#),
+            (Some(4321), Some(r#"x",pid=1,fd=0"#.into()))
+        );
+        // The same with the brackets and a trailing space, 15 bytes.
+        assert_eq!(
+            ss_first_user(r#"users:(("",pid=1,fd=0)) ",pid=4321,fd=3))"#),
+            (Some(4321), Some(r#"",pid=1,fd=0)) "#.into()))
+        );
+        assert_eq!(
+            ss_first_user(r#"users:(("pid=1,fd=0",pid=4321,fd=3))"#),
+            (Some(4321), Some("pid=1,fd=0".into()))
+        );
+    }
+
+    #[test]
+    fn ss_users_with_several_entries() {
+        let field = r#"users:(("nginx",pid=10,fd=6),("nginx",pid=11,fd=6),("ng x",pid=12,fd=6))"#;
+        assert_eq!(
+            parse_ss_users(field),
+            vec![
+                (10, "nginx".to_string()),
+                (11, "nginx".to_string()),
+                (12, "ng x".to_string()),
+            ]
+        );
+        // The row is attributed to the first entry, as before.
+        assert_eq!(ss_first_user(field), (Some(10), Some("nginx".into())));
+    }
+
+    #[test]
+    fn ss_users_entry_with_pid_text_among_several() {
+        let field = r#"users:(("a",pid=10,fd=6),("x",pid=1,fd=0",pid=11,fd=7))"#;
+        assert_eq!(
+            parse_ss_users(field),
+            vec![(10, "a".to_string()), (11, r#"x",pid=1,fd=0"#.to_string())]
+        );
+    }
+
+    #[test]
+    fn ss_users_name_with_an_entry_separator_keeps_the_real_pid() {
+        // A name of `a),("b`: the name is cut short, the pid is still the
+        // one ss wrote.
+        assert_eq!(
+            parse_ss_users(r#"users:(("a),("b",pid=5,fd=3))"#),
+            vec![(5, "b".to_string())]
+        );
+    }
+
+    #[test]
+    fn ss_users_ignores_text_after_the_field() {
+        assert_eq!(
+            ss_first_user(r#"users:(("curl",pid=1234,fd=7)) ino:5 sk:1f cgroup:/user.slice <->"#),
+            (Some(1234), Some("curl".into()))
+        );
+    }
+
+    #[test]
+    fn ss_users_malformed_field_has_no_pid() {
+        for field in [
+            "users:",
+            "users:(",
+            "users:(())",
+            r#"users:(("a",pid=,fd=3))"#,
+            r#"users:(("a",pid=12,fd=))"#,
+            r#"users:(("a",pid=+12,fd=3))"#,
+            r#"users:(("a",pid=99999999999,fd=3))"#,
+            r#"users:(("a",pid=12,fd=3)"#,
+            r#"users:(("a b"#,
+        ] {
+            assert_eq!(ss_first_user(field), (None, None), "{field}");
+        }
+    }
+
+    #[test]
+    fn ss_users_field_is_found_only_at_a_token_start() {
+        assert_eq!(ss_users_field("tcp x 0 0 a:1 b:2"), None);
+        assert_eq!(
+            ss_users_field("tcp x 0 0 a:1 xusers:((\"a\",pid=1,fd=2))"),
+            None
+        );
+        assert_eq!(
+            ss_users_field("tcp x 0 0 a:1 b:2 users:((\"u users:((\",pid=7,fd=2))"),
+            Some("users:((\"u users:((\",pid=7,fd=2))")
+        );
     }
 
     #[cfg(target_os = "macos")]

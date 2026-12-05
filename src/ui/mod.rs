@@ -6,4 +6,5 @@ pub mod lite;
 pub mod palette;
 pub mod settings;
 pub mod theme;
+pub mod tty;
 pub mod widgets;

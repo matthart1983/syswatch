@@ -404,9 +404,9 @@ dependencies = [
 
 [[package]]
 name = "ctrlc"
-version = "3.5.3"
+version = "3.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11247e6c4f83c2b15748f4873805483deaa2bbc855e773817c07a9f987f55c62"
+checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
 dependencies = [
  "dispatch2",
  "nix 0.31.3",
@@ -997,9 +997,9 @@ dependencies = [
 
 [[package]]
 name = "macpow"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2a84b85461c945b1c18b77593bb67e2c5812df31ca97a0cb329420ebc6aaeb3"
+checksum = "fd5480b814ae22c225ee0226b06b6fd4878f3846c18e7f21735b144bab019f80"
 dependencies = [
  "anyhow",
  "core-foundation",

@@ -22,6 +22,12 @@ use super::services::ServicesCollector;
 /// current design (sysinfo handles aren't Sync).
 pub struct Collector {
     sys: System,
+    /// Processes only. Kept apart from `sys` because on Linux sysinfo works
+    /// out a process's CPU% from its own last two reads of `/proc/stat`.
+    /// `sys` rereads that every tick while processes refresh every few
+    /// seconds, so sharing one `System` divided seconds of process time by
+    /// one tick of machine time and read several times too high.
+    procs_sys: System,
     disks: Disks,
     nets: Networks,
     users: Users,
@@ -40,7 +46,7 @@ pub struct Collector {
     /// Base per-process rows from the last actual refresh. `collect_procs`
     /// re-reads `/proc/<pid>/status` per process (for thread count and peak
     /// RSS) and clones every name/cmdline string, on top of walking every
-    /// entry in `self.sys.processes()` -- real cost, worth skipping on the
+    /// entry in `self.procs_sys.processes()` -- real cost, worth skipping on the
     /// ticks where sysinfo's own cached process data hasn't changed at
     /// all. Cloned and re-merged with the per-tick bw/gpu/mem detail on
     /// every sample; only rebuilt when `procs_stale`.
@@ -76,12 +82,16 @@ fn process_refresh_kind() -> ProcessRefreshKind {
 }
 
 /// What `Collector::new` refreshes before the first sample: CPU and memory
-/// as `sample` refreshes them, and processes with [`process_refresh_kind`].
+/// as `sample` refreshes them.
 fn startup_refresh_kind() -> RefreshKind {
     RefreshKind::new()
         .with_cpu(CpuRefreshKind::everything())
         .with_memory(MemoryRefreshKind::everything())
-        .with_processes(process_refresh_kind())
+}
+
+/// The same for processes, with [`process_refresh_kind`].
+fn startup_procs_refresh_kind() -> RefreshKind {
+    RefreshKind::new().with_processes(process_refresh_kind())
 }
 
 impl Collector {
@@ -94,6 +104,7 @@ impl Collector {
         let _ = tick_ms; // suppress unused on non-macos
 
         let sys = System::new_with_specifics(startup_refresh_kind());
+        let procs_sys = System::new_with_specifics(startup_procs_refresh_kind());
         let disks = Disks::new_with_refreshed_list();
         let nets = Networks::new_with_refreshed_list();
         let users = Users::new_with_refreshed_list();
@@ -119,6 +130,7 @@ impl Collector {
 
         Self {
             sys,
+            procs_sys,
             disks,
             nets,
             users,
@@ -177,7 +189,7 @@ impl Collector {
             .map(|t| now.duration_since(t) >= PROCS_REFRESH)
             .unwrap_or(true);
         if procs_stale {
-            self.sys.refresh_processes_specifics(
+            self.procs_sys.refresh_processes_specifics(
                 sysinfo::ProcessesToUpdate::All,
                 true,
                 process_refresh_kind(),
@@ -396,7 +408,7 @@ impl Collector {
             .unwrap_or_else(|| {
                 let mut r = 0u64;
                 let mut w = 0u64;
-                for (_pid, p) in self.sys.processes() {
+                for (_pid, p) in self.procs_sys.processes() {
                     let io = p.disk_usage();
                     r = r.saturating_add(io.total_read_bytes);
                     w = w.saturating_add(io.total_written_bytes);
@@ -511,10 +523,10 @@ impl Collector {
 
     fn collect_procs(&mut self, dt: f64) -> Vec<ProcTick> {
         let mut next_io: HashMap<u32, (u64, u64)> =
-            HashMap::with_capacity(self.sys.processes().len());
-        let mut out: Vec<ProcTick> = Vec::with_capacity(self.sys.processes().len());
+            HashMap::with_capacity(self.procs_sys.processes().len());
+        let mut out: Vec<ProcTick> = Vec::with_capacity(self.procs_sys.processes().len());
 
-        for (pid, p) in self.sys.processes() {
+        for (pid, p) in self.procs_sys.processes() {
             // sysinfo lists Linux tasks (threads) as separate processes.
             // A thread shares its group's memory map, so keeping them
             // repeats the same RSS/PSS once per thread — the main row
@@ -901,7 +913,7 @@ mod tests {
     use super::*;
 
     /// Two `sample()` calls well inside `PROCS_REFRESH` must reuse the
-    /// cached process list rather than re-walking `self.sys.processes()`
+    /// cached process list rather than re-walking `self.procs_sys.processes()`
     /// and re-reading `/proc/<pid>/status` for every process again.
     /// Guards the fix where that re-walk ran on every tick regardless of
     /// staleness (wasted work), and separately caused `io_read_rate` /
@@ -1009,7 +1021,42 @@ Threads:\t17
             assert_eq!(unused, UpdateKind::Never);
         }
         // Startup asks for the same process fields as every later refresh.
-        assert_eq!(startup_refresh_kind().processes(), Some(kind));
+        assert_eq!(startup_procs_refresh_kind().processes(), Some(kind));
+    }
+
+    /// One busy single-threaded process can use at most one CPU. Ticks between
+    /// two process refreshes must not shrink the time its CPU% is divided by.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_on_one_cpu_reads_at_most_100pct() {
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let busy = Kill(
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do :; done"])
+                .spawn()
+                .unwrap(),
+        );
+        let pid = busy.0.id();
+        let mut c = Collector::new(500);
+        c.sample();
+        let started = std::time::Instant::now();
+        let cpu = loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let snap = c.sample();
+            let cpu = snap.procs.iter().find(|p| p.pid == pid).unwrap().cpu_pct;
+            if cpu > 1.0 {
+                break cpu;
+            }
+            assert!(started.elapsed().as_secs() < 20, "never measured");
+        };
+        // A little over 100 is clock-tick rounding.
+        assert!(cpu < 115.0, "one busy loop read {cpu}%");
     }
 
     /// This test process has an environment and a command line sysinfo can
@@ -1022,7 +1069,7 @@ Threads:\t17
         let mut c = Collector::new(1000);
         c.sample();
         let me = c
-            .sys
+            .procs_sys
             .process(Pid::from_u32(std::process::id()))
             .expect("this process is listed");
         assert!(!me.cmd().is_empty(), "cmd is still read");

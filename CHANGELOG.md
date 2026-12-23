@@ -15,6 +15,13 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Fixed
+
+- Process CPU% on Linux was several times too high: about 3 times at the
+  default 1 s tick, more at faster ticks, up to the cap of 100% per CPU.
+  Processes refresh every 3 s, but their CPU time was divided by the length of
+  one tick. macOS was not affected.
+
 ## [0.14.7] - 2026-12-06
 
 ### Security

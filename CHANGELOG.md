@@ -15,6 +15,8 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+## [0.14.8] - 2026-12-23
+
 ### Fixed
 
 - Process CPU% on Linux was several times too high: about 3 times at the

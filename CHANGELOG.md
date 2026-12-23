@@ -22,6 +22,13 @@ brackets are issues and pull requests.
   Processes refresh every 3 s, but their CPU time was divided by the length of
   one tick. macOS was not affected.
 
+### Changed
+
+- `serde_json` 1.0.154 → 1.0.157, which fixes RUSTSEC-2026-0649, 0650 and 0659
+  (#70). `serde`, `chrono` and `ctrlc` are updated too.
+- `pin-project-lite` 0.2.17 → 0.2.19. The older version was withdrawn from
+  crates.io.
+
 ## [0.14.7] - 2026-12-06
 
 ### Security

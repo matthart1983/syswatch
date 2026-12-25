@@ -74,7 +74,7 @@ mod tests {
             disks: Vec::new(),
             disk_io: Default::default(),
             net: Vec::new(),
-            procs: Vec::new(),
+            procs: Default::default(),
             gpus: Vec::new(),
             power: Default::default(),
             services: Vec::new(),

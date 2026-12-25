@@ -65,6 +65,29 @@ pub fn enter() -> io::Result<Session> {
     Ok(Session(()))
 }
 
+/// Ask the terminal for clicks and the wheel, or stop asking. Motion is left
+/// out: nothing reacts to it, and it would wake the loop on every pixel.
+pub fn set_mouse(on: bool) -> io::Result<()> {
+    write_mouse(&mut io::stdout(), on)
+}
+
+#[cfg(unix)]
+fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
+    // Presses, releases and wheel (1000), with SGR coordinates (1006).
+    let state = if on { 'h' } else { 'l' };
+    write!(out, "\x1b[?1000{state}\x1b[?1006{state}")?;
+    out.flush()
+}
+
+#[cfg(not(unix))]
+fn write_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
+    if on {
+        execute!(out, crossterm::event::EnableMouseCapture)
+    } else {
+        execute!(out, crossterm::event::DisableMouseCapture)
+    }
+}
+
 /// Put the terminal back as [`enter`] found it. Only the first call after
 /// `enter` does anything, so any exit path can call it.
 pub fn restore() {
@@ -82,6 +105,7 @@ fn restore_if_active(out: &mut impl Write, raw_off: impl FnOnce() -> io::Result<
 /// refuses to leave raw mode should still get its main screen and cursor
 /// back.
 fn restore_into(out: &mut impl Write, raw_off: impl FnOnce() -> io::Result<()>) {
+    let _ = write_mouse(out, false);
     let _ = raw_off();
     let _ = queue!(out, LeaveAlternateScreen);
     let _ = queue!(out, cursor::Show);
@@ -292,6 +316,7 @@ mod tests {
         restore_into(&mut out, || Err(io::Error::other("not a tty")));
         let out = String::from_utf8(out).unwrap();
         let at = |seq: &str| out.find(seq).unwrap_or_else(|| panic!("{seq:?}: {out:?}"));
+        assert!(at("\x1b[?1000l") < at("\x1b[?1049l"), "{out:?}");
         assert!(at("\x1b[?1049l") < at("\x1b[?25h"), "{out:?}");
     }
 

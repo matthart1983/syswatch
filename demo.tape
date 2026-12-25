@@ -45,37 +45,37 @@ Sleep 3s
 Type "3"
 Sleep 6s
 
-# [6] Procs — %MEM utilisation, R/s + W/s split, measured NET columns
+# [5] Procs — %MEM utilisation, R/s + W/s split, measured NET columns
 # (estimates get a ~ marker). Sort by the new mem key, then walk the
 # selection to show the drill-in: threads, peak memory, ~W draw.
-Type "6"
+Type "5"
 Sleep 3s
 Type "s"
 Sleep 3s
 Down@250ms 4
 Sleep 3s
 
-# [7] GPU — per-device utilization + VRAM time-series, renderer/tiler
+# [6] GPU — per-device utilization + VRAM time-series, renderer/tiler
 # split on Apple Silicon.
-Type "7"
+Type "6"
 Sleep 4s
 
-# [8] Power — NEW in v0.7.2: top energy consumers, measured CPU-rail
+# [7] Power — NEW in v0.7.2: top energy consumers, measured CPU-rail
 # watts attributed by CPU share (~ marks the estimate).
-Type "8"
+Type "7"
 Sleep 6s
 
-# [-] Timeline — stacked activity strips + scrubber. Walk back, then return live.
-Type "-"
+# [0] Timeline — stacked activity strips + scrubber. Walk back, then return live.
+Type "0"
 Sleep 3s
 Left@200ms 12
 Sleep 2s
 Right@200ms 12
 Sleep 2s
 
-# [+] Insights — plain-English anomaly cards (now PSI stall, leak
+# [-] Insights — plain-English anomaly cards (now PSI stall, leak
 # detection, energy hogs).
-Type "+"
+Type "-"
 Sleep 4s
 
 # Back to Overview to land the closing frame.

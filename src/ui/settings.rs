@@ -1,28 +1,31 @@
 //! Settings popup. Shape mirrors netwatch's `ui::settings`: a centered
-//! modal listing rows of label/value, ↑↓ to move, ←→ to cycle enum
-//! values, Enter to edit numerics, S to save to disk, Esc to close.
+//! modal listing rows of label/value, ↑↓ to move, ←→ to change a choice,
+//! Enter to edit a number, S to save to disk, Esc to close. Changes apply at
+//! once; the title says whether they are on disk too.
 //!
 //! All mutation flows through `apply_edit` so the row→config mapping
 //! lives in one place and stays unit-testable.
 
 use ratatui::{
-    layout::{Alignment, Rect},
-    style::Style,
+    layout::Rect,
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::config::{SyswatchConfig, MAX_TICK_MS, MIN_TICK_MS};
-use crate::ui::palette as p;
+use crate::ui::mouse::Hit;
 use crate::ui::theme;
+use crate::ui::{kit, palette as p};
 
 /// Tab-name strings accepted by `default_tab`. Kept in sync with
 /// `app::TabId::from_str_loose`. Order = cycle order in the popup.
 pub const TAB_NAMES: &[&str] = &[
-    "overview", "cpu", "memory", "disks", "fs", "procs", "gpu", "power", "services", "net",
-    "timeline", "insights",
+    "overview", "cpu", "memory", "disks", "procs", "gpu", "power", "services", "net", "timeline",
+    "insights",
 ];
 
 pub mod cursor {
@@ -30,167 +33,234 @@ pub mod cursor {
     pub const GRAPH_STYLE: usize = 1;
     pub const GRAPH_FADE: usize = 2;
     pub const DEFAULT_TAB: usize = 3;
-    pub const TICK_MS: usize = 4;
+    pub const MOUSE: usize = 4;
+    pub const TICK_MS: usize = 5;
 }
 
-pub const ROWS: usize = 5;
+pub const ROWS: usize = 6;
 
 /// Whether the row at `idx` is enum-cycled (←→) vs free-text (Enter).
-fn is_enum_row(idx: usize) -> bool {
+pub fn is_enum_row(idx: usize) -> bool {
     matches!(
         idx,
-        cursor::THEME | cursor::GRAPH_STYLE | cursor::GRAPH_FADE | cursor::DEFAULT_TAB
+        cursor::THEME
+            | cursor::GRAPH_STYLE
+            | cursor::GRAPH_FADE
+            | cursor::DEFAULT_TAB
+            | cursor::MOUSE
     )
 }
 
-struct Row {
-    label: &'static str,
-    value: String,
-}
-
-fn build_rows(cfg: &SyswatchConfig) -> Vec<Row> {
-    vec![
-        Row {
-            label: "Theme",
-            value: cfg.theme.clone(),
-        },
-        Row {
-            label: "Graph Style",
-            value: cfg.graph_style.clone(),
-        },
-        Row {
-            label: "Graph Fade (btop)",
-            value: if cfg.graph_fade { "on" } else { "off" }.into(),
-        },
-        Row {
-            label: "Default Tab",
-            value: cfg.default_tab.clone(),
-        },
-        Row {
-            label: "Tick (ms)",
-            value: cfg.tick_ms.to_string(),
-        },
+/// Label and value of each row, in cursor order.
+fn build_rows(cfg: &SyswatchConfig) -> [(&'static str, String); ROWS] {
+    let on = |b: bool| if b { "on" } else { "off" }.to_string();
+    [
+        ("Theme", cfg.theme.clone()),
+        ("Graph style", cfg.graph_style.clone()),
+        ("Graph fade", on(cfg.graph_fade)),
+        ("Opens on", cfg.default_tab.clone()),
+        ("Mouse", on(cfg.mouse)),
+        ("Sample every", format!("{} ms", cfg.tick_ms)),
     ]
 }
 
-pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    let popup_w = (area.width * 60 / 100)
-        .max(50)
-        .min(area.width.saturating_sub(4));
-    let popup_h = (ROWS as u16 + 7).min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(popup_h)) / 2;
-    let popup = Rect::new(x, y, popup_w, popup_h);
+/// What the selected setting does, in two lines at most.
+fn describe(cfg: &SyswatchConfig, cursor: usize) -> [String; 2] {
+    let two = |a: &str, b: &str| [a.to_string(), b.to_string()];
+    let own_colors = cfg.theme == "terminal";
+    match cursor {
+        cursor::THEME if own_colors => two(
+            "Only the 16 colors your terminal is set to.",
+            "They can't be blended, so graphs have no gradient.",
+        ),
+        cursor::THEME => two("Colors of every view.", "t changes it without this menu."),
+        cursor::GRAPH_STYLE if cfg.graph_style == "bars" => two(
+            "Solid blocks, one character per sample.",
+            "g changes it without this menu.",
+        ),
+        cursor::GRAPH_STYLE => two(
+            "One column of dots per sample: twice the history of bars.",
+            "g changes it without this menu.",
+        ),
+        cursor::GRAPH_FADE if own_colors => two("Dims the older half of each graph.", ""),
+        cursor::GRAPH_FADE => two(
+            "Older samples fade out, over a faint grid.",
+            "Long tables fade towards the bottom.",
+        ),
+        cursor::DEFAULT_TAB => two("The tab syswatch starts on.", "--tab overrides it."),
+        cursor::MOUSE => two(
+            "Click tabs, rows and graphs; the wheel moves the selection.",
+            "While on, hold Shift to select text in most terminals.",
+        ),
+        _ => {
+            let kept = cfg.tick_ms * crate::app::SESSION_CAP as u64;
+            [
+                format!("{MIN_TICK_MS} to {MAX_TICK_MS} ms."),
+                format!(
+                    "You can look back over the last {}.",
+                    kit::span(std::time::Duration::from_millis(kept))
+                ),
+            ]
+        }
+    }
+}
 
+const POPUP_W: u16 = 66;
+/// Rows of text around the settings: a blank line above and below them, two
+/// lines of description, a blank one and the keys.
+const AROUND: u16 = 6;
+const VALUE_X: u16 = 19;
+
+pub fn render(f: &mut Frame, app: &App, area: Rect) {
+    let popup_w = POPUP_W.min(area.width.saturating_sub(4));
+    let popup_h = (ROWS as u16 + AROUND + 2).min(area.height.saturating_sub(2));
+    if popup_w < 12 || popup_h < 4 {
+        return;
+    }
+    let popup = Rect::new(
+        area.x + (area.width - popup_w) / 2,
+        area.y + (area.height - popup_h) / 2,
+        popup_w,
+        popup_h,
+    );
     f.render_widget(Clear, popup);
 
-    let title = if let Some(path) = SyswatchConfig::path() {
-        format!(" Settings — {} ", path.display())
+    let cfg = &app.user_config;
+    let (state, state_style) = if *cfg == app.saved_config {
+        (" saved ", kit::muted())
     } else {
-        " Settings ".to_string()
+        (" not saved ", Style::default().fg(p::status_warn()))
     };
-    let block = Block::default()
-        .title(title)
+    let mut block = Block::default()
+        .title(Line::from(Span::styled(
+            " Settings ",
+            Style::default()
+                .fg(p::active_tab())
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_top(Line::from(Span::styled(state, state_style)).right_aligned())
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p::brand()))
         .style(Style::default().bg(p::bg()));
+    if let Some(path) = SyswatchConfig::path() {
+        let path = short_path(&path, popup_w.saturating_sub(6) as usize);
+        block = block.title_bottom(Line::from(Span::styled(format!(" {path} "), kit::muted())));
+    }
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    let rows = build_rows(&app.user_config);
-    let label_w = 16;
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
+    // On a short terminal the description goes first, then the blank lines,
+    // and then the list scrolls. The keys always stay.
+    let roomy = inner.height >= ROWS as u16 + AROUND;
+    let spare = inner
+        .height
+        .saturating_sub(1 + u16::from(roomy) * (AROUND - 1));
+    let visible = (spare as usize).min(ROWS);
+    let first = (app.settings_cursor + 1).saturating_sub(visible);
+    let end = inner.right().saturating_sub(1);
+    let value_x = (inner.x + VALUE_X).min(inner.x + inner.width / 2);
+
+    let mut y = inner.y + u16::from(roomy);
+    let rows = build_rows(cfg);
+    for (i, (label, value)) in rows.iter().enumerate().skip(first).take(visible) {
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        app.hits.add(row, Hit::Setting(i));
         let selected = i == app.settings_cursor;
-        let editing = selected && app.settings_editing;
-        let indicator = if selected { "▸ " } else { "  " };
-        let label_style = if selected {
-            Style::default().fg(p::active_tab()).bold()
-        } else {
-            Style::default().fg(p::brand())
-        };
-        let value_display = if editing {
-            format!("{}▏", app.settings_edit_buf)
+        let mut style = kit::plain();
+        if selected {
+            kit::select(f, row, y);
+            style = kit::bold();
+        }
+        let hint = Style::default().fg(p::key_hint());
+        kit::put(f, inner.x + 2, y, value_x - 1, label, style);
+        if selected && app.settings_editing {
+            let x = kit::put(f, value_x, y, end, &app.settings_edit_buf, style);
+            let x = kit::put(f, x, y, end, "\u{258f}", hint);
+            kit::put(f, x, y, end, "ms", kit::muted());
         } else if selected && is_enum_row(i) {
-            format!("◀ {} ▶", row.value)
+            // The arrows sit outside the column, so the values stay aligned.
+            kit::put(f, value_x - 2, y, end, "\u{25c2}", hint);
+            let x = kit::put(f, value_x, y, end, value, style);
+            kit::put(f, x + 1, y, end, "\u{25b8}", hint);
         } else {
-            row.value.clone()
-        };
-        let value_style = if editing {
-            Style::default().fg(p::text_primary()).bg(p::selection_bg())
-        } else if selected {
-            Style::default().fg(p::text_primary())
-        } else {
-            Style::default().fg(p::text_muted())
-        };
-        lines.push(Line::from(vec![
-            Span::styled(indicator.to_string(), label_style),
-            Span::styled(
-                format!("{:<width$}", row.label, width = label_w),
-                label_style,
-            ),
-            Span::styled(value_display, value_style),
-        ]));
-    }
-    lines.push(Line::raw(""));
-    if let Some(status) = &app.settings_status {
-        lines.push(Line::from(Span::styled(
-            format!("  {}", status),
-            Style::default().fg(p::status_good()),
-        )));
-    } else {
-        lines.push(Line::raw(""));
+            kit::put(f, value_x, y, end, value, style);
+        }
+        y += 1;
     }
 
-    let body_h = inner.height.saturating_sub(1);
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        Rect::new(inner.x, inner.y, inner.width, body_h),
-    );
+    if roomy {
+        y += 1;
+        let text = match &app.settings_status {
+            Some(Ok(done)) => [(done.clone(), p::status_good()), Default::default()],
+            Some(Err(error)) => [(error.clone(), p::status_error()), Default::default()],
+            None => describe(cfg, app.settings_cursor).map(|l| (l, p::text_muted())),
+        };
+        for (line, color) in &text {
+            kit::put(f, inner.x + 2, y, end, line, Style::default().fg(*color));
+            y += 1;
+        }
+    }
 
-    // Footer hotkeys mirror the netwatch popup.
-    let footer_spans: Vec<Span> = if app.settings_editing {
-        vec![
-            Span::styled("Enter", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Apply  "),
-            Span::styled("Esc", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Cancel"),
-        ]
+    let y = inner.bottom() - 1;
+    // Without room for the message its own line, it takes the keys' line.
+    if let (false, Some(status)) = (roomy, &app.settings_status) {
+        let (text, color) = match status {
+            Ok(done) => (done, p::status_good()),
+            Err(error) => (error, p::status_error()),
+        };
+        kit::put(f, inner.x + 2, y, end, text, Style::default().fg(color));
+        return;
+    }
+    let keys: &[(&str, &str)] = if app.settings_editing {
+        &[("Enter", "apply"), ("Esc", "cancel")]
     } else if is_enum_row(app.settings_cursor) {
-        vec![
-            Span::styled("←→", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Cycle  "),
-            Span::styled("↑↓", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Navigate  "),
-            Span::styled("S", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Save  "),
-            Span::styled("Esc", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Close"),
+        &[
+            ("Esc", "close"),
+            ("S", "save"),
+            ("\u{2190} \u{2192}", "change"),
+            ("\u{2191} \u{2193}", "move"),
         ]
     } else {
-        vec![
-            Span::styled("↑↓", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Navigate  "),
-            Span::styled("Enter", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Edit  "),
-            Span::styled("S", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Save  "),
-            Span::styled("Esc", Style::default().fg(p::key_hint()).bold()),
-            Span::raw(":Close"),
+        &[
+            ("Esc", "close"),
+            ("S", "save"),
+            ("Enter", "edit"),
+            ("\u{2191} \u{2193}", "move"),
         ]
     };
-    let footer_area = Rect::new(
-        inner.x,
-        inner.y + inner.height.saturating_sub(1),
-        inner.width,
-        1,
-    );
-    f.render_widget(
-        Paragraph::new(Line::from(footer_spans))
-            .alignment(Alignment::Center)
-            .style(Style::default().bg(p::bg())),
-        footer_area,
-    );
+    let mut x = inner.x + 2;
+    for (key, what) in keys {
+        // Whole or not at all.
+        if x as usize + key.width() + 1 + what.width() > end as usize {
+            break;
+        }
+        let bold = Style::default()
+            .fg(p::key_hint())
+            .add_modifier(Modifier::BOLD);
+        x = kit::put(f, x, y, end, key, bold);
+        x = kit::put(f, x + 1, y, end, what, kit::muted()) + 3;
+    }
+}
+
+/// `path` with the home directory as `~`, and its start cut where it is
+/// longer than `room`: the end is what tells one file from another.
+fn short_path(path: &std::path::Path, room: usize) -> String {
+    let home = dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(|r| r.to_path_buf()));
+    let text = match home {
+        Some(rest) => format!("~/{}", crate::display_path::display_path(&rest)),
+        None => crate::display_path::display_path(path).to_string(),
+    };
+    if text.width() <= room {
+        return text;
+    }
+    let mut tail = String::new();
+    for c in text.chars().rev() {
+        if tail.width() + 2 > room {
+            break;
+        }
+        tail.insert(0, c);
+    }
+    format!("\u{2026}{tail}")
 }
 
 /// Cycle to the next value for an enum row. No-op for non-enum rows.
@@ -213,6 +283,7 @@ pub fn cycle_next(cfg: &mut SyswatchConfig, cursor: usize) {
         c if c == cursor::GRAPH_FADE => {
             cfg.graph_fade = !cfg.graph_fade;
         }
+        c if c == cursor::MOUSE => cfg.mouse = !cfg.mouse,
         c if c == cursor::DEFAULT_TAB => {
             let i = TAB_NAMES
                 .iter()
@@ -236,6 +307,7 @@ pub fn cycle_prev(cfg: &mut SyswatchConfig, cursor: usize) {
         }
         c if c == cursor::GRAPH_STYLE => cycle_next(cfg, cursor), // 2-state, same direction
         c if c == cursor::GRAPH_FADE => cycle_next(cfg, cursor),  // toggle
+        c if c == cursor::MOUSE => cycle_next(cfg, cursor),       // toggle
         c if c == cursor::DEFAULT_TAB => {
             let i = TAB_NAMES
                 .iter()
@@ -257,12 +329,9 @@ pub fn apply_edit(cfg: &mut SyswatchConfig, cursor: usize, value: &str) -> Resul
             let v: u64 = value
                 .trim()
                 .parse()
-                .map_err(|_| "Tick must be a positive integer".to_string())?;
+                .map_err(|_| "Enter a whole number of milliseconds.".to_string())?;
             if !(MIN_TICK_MS..=MAX_TICK_MS).contains(&v) {
-                return Err(format!(
-                    "Tick must be between {} and {} ms",
-                    MIN_TICK_MS, MAX_TICK_MS
-                ));
+                return Err(format!("Enter {} to {} ms.", MIN_TICK_MS, MAX_TICK_MS));
             }
             cfg.tick_ms = v;
             Ok(())
@@ -283,6 +352,95 @@ pub fn edit_value(cfg: &SyswatchConfig, cursor: usize) -> String {
 mod tests {
     use super::*;
 
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, app, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    fn open() -> App {
+        let mut app = App::new(crate::app::TabId::Overview, cfg());
+        app.open_settings();
+        app
+    }
+
+    #[test]
+    fn every_label_is_clear_of_its_value_and_values_line_up() {
+        let mut app = open();
+        for sel in 0..ROWS {
+            app.settings_cursor = sel;
+            let s = screen(&app, 80, 24);
+            let starts: Vec<usize> = build_rows(&app.user_config)
+                .iter()
+                .map(|(label, value)| {
+                    let line = s.lines().find(|l| l.contains(label)).expect(label);
+                    let chars: Vec<char> = line.chars().collect();
+                    let label_at = line[..line.find(label).unwrap()].chars().count();
+                    let after = label_at + label.len();
+                    assert_eq!(chars[after], ' ', "{line}");
+                    let rest: String = chars[after..].iter().collect();
+                    after + rest[..rest.find(value.as_str()).unwrap()].chars().count()
+                })
+                .collect();
+            assert!(starts.iter().all(|x| *x == starts[0]), "{starts:?}\n{s}");
+        }
+    }
+
+    #[test]
+    fn descriptions_fit_the_popup() {
+        for theme in ["dark", "terminal"] {
+            for style in ["dots", "bars"] {
+                let c = SyswatchConfig {
+                    theme: theme.into(),
+                    graph_style: style.into(),
+                    ..cfg()
+                };
+                for row in 0..ROWS {
+                    for line in describe(&c, row) {
+                        assert!(line.width() <= POPUP_W as usize - 5, "{line}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_says_whether_the_settings_are_on_disk() {
+        let mut app = open();
+        assert!(screen(&app, 80, 24).contains(" saved "));
+        cycle_next(&mut app.user_config, cursor::MOUSE);
+        assert!(screen(&app, 80, 24).contains(" not saved "));
+    }
+
+    #[test]
+    fn the_selected_row_and_the_way_out_show_at_any_size() {
+        let mut app = open();
+        for sel in 0..ROWS {
+            app.settings_cursor = sel;
+            let label = build_rows(&app.user_config)[sel].0;
+            for (w, h) in [(40, 6), (40, 9), (60, 12), (80, 24)] {
+                let s = screen(&app, w, h);
+                assert!(s.contains(label) && s.contains("Esc close"), "{w}x{h}\n{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        let path = std::path::Path::new("/a/very/long/way/down/syswatch/config.toml");
+        let short = short_path(path, 24);
+        assert!(
+            short.width() <= 24 && short.starts_with('\u{2026}'),
+            "{short}"
+        );
+        assert!(short.ends_with("syswatch/config.toml"), "{short}");
+        assert_eq!(short_path(path, 80), path.display().to_string());
+    }
+
     fn cfg() -> SyswatchConfig {
         SyswatchConfig::default()
     }
@@ -300,11 +458,11 @@ mod tests {
     #[test]
     fn cycle_graph_style_toggles() {
         let mut c = cfg();
-        assert_eq!(c.graph_style, "bars");
-        cycle_next(&mut c, cursor::GRAPH_STYLE);
         assert_eq!(c.graph_style, "dots");
         cycle_next(&mut c, cursor::GRAPH_STYLE);
         assert_eq!(c.graph_style, "bars");
+        cycle_next(&mut c, cursor::GRAPH_STYLE);
+        assert_eq!(c.graph_style, "dots");
     }
 
     #[test]

@@ -19,10 +19,26 @@ impl<T: Clone> Ring<T> {
         }
     }
     pub fn push(&mut self, v: T) {
-        if self.inner.len() == self.cap {
+        while self.inner.len() >= self.cap.max(1) {
             self.inner.pop_front();
         }
         self.inner.push_back(v);
+    }
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+    /// Change the capacity, dropping the oldest entries when it shrinks.
+    pub fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+        while self.inner.len() > cap.max(1) {
+            self.inner.pop_front();
+        }
+    }
+    /// The newest `n` entries, oldest first. What a rule that judges a short
+    /// window reads, so its cost doesn't grow with the length of the session.
+    pub fn tail(&self, n: usize) -> Vec<T> {
+        let skip = self.inner.len().saturating_sub(n);
+        self.inner.iter().skip(skip).cloned().collect()
     }
     #[allow(dead_code)]
     pub fn iter(&self) -> impl Iterator<Item = &T> {
@@ -63,6 +79,28 @@ mod tests {
         assert_eq!(r.len(), 0);
         assert_eq!(r.last(), None);
         assert_eq!(r.nth_back(0), None);
+    }
+
+    #[test]
+    fn tail_returns_the_newest_entries_in_order() {
+        let mut r: Ring<u32> = Ring::new(4);
+        for v in 0..6 {
+            r.push(v);
+        }
+        assert_eq!(r.tail(2), vec![4, 5]);
+        assert_eq!(r.tail(99), vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_changed_cap_keeps_the_newest_entries() {
+        let mut r: Ring<u32> = Ring::new(2);
+        r.push(1);
+        r.push(2);
+        r.set_cap(3);
+        r.push(3);
+        assert_eq!(r.to_vec(), vec![1, 2, 3]);
+        r.set_cap(1);
+        assert_eq!(r.to_vec(), vec![3]);
     }
 
     /// A ring sized for a long replay reserves a few slots, then grows

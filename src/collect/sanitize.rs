@@ -104,6 +104,9 @@ pub fn scrub_snapshot(snap: &mut Snapshot) {
     }
     scrub_opt(&mut snap.power.live_data_hint);
 
+    for p in &mut snap.procs {
+        scrub_opt(&mut p.service);
+    }
     for s in &mut snap.services {
         scrub(&mut s.name);
         scrub(&mut s.detail);
@@ -177,7 +180,8 @@ mod tests {
                 procs: vec![ProcTick {
                     state,
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 ..Default::default()
             };
             scrub_snapshot(&mut snap);
@@ -212,7 +216,8 @@ mod tests {
                 name: evil.into(),
                 cmd: evil.into(),
                 ..Default::default()
-            }],
+            }]
+            .into(),
             gpus: vec![GpuTick {
                 name: evil.into(),
                 vendor: evil.into(),

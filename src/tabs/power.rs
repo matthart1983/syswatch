@@ -8,43 +8,141 @@ use ratatui::{
 
 use crate::app::{App, Snapshot};
 use crate::collect::{BatteryTick, PowerSource, PowerTick};
+use crate::insights::sensor_name;
 use crate::ui::{
     graph::GraphStyle,
+    kit::{self, Track},
     palette as p,
     widgets::{block_bar_styled, panel},
 };
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    // Per-process energy panel only when the platform bills energy
-    // (macOS Apple Silicon) — elsewhere the space goes to thermals.
+    // Per-process energy only where the platform bills it (Apple Silicon).
     let has_energy = snap.procs.iter().any(|p| p.power_w.is_some());
-    let constraints = if has_energy {
-        vec![
-            Constraint::Length(8),  // battery
-            Constraint::Length(7),  // power source / throttle / draw
-            Constraint::Length(10), // top energy consumers
-            Constraint::Min(0),     // thermal zones / fans
-        ]
+    let rows = sensors(&snap.power).len().max(snap.power.fans.len()) as u16;
+    let thermal_h = (rows + 2).clamp(5, 12);
+    let energy_h = if has_energy && area.height >= 34 {
+        8
     } else {
-        vec![
-            Constraint::Length(8),
-            Constraint::Length(7),
-            Constraint::Min(0),
-        ]
+        0
     };
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
-
-    draw_battery(f, v[0], &snap.power, app.graph_style);
-    draw_status(f, v[1], &snap.power);
-    if has_energy {
-        draw_energy(f, v[2], app, snap);
-        draw_thermal(f, v[3], &snap.power, app.graph_style, app.graph_opts());
-    } else {
-        draw_thermal(f, v[2], &snap.power, app.graph_style, app.graph_opts());
+    let status_h = if area.height >= 28 { 8 } else { 0 };
+    let [history, status, energy, thermal] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(status_h),
+        Constraint::Length(energy_h),
+        Constraint::Length(thermal_h.min(area.height / 2)),
+    ])
+    .areas(area);
+    draw_history(f, history, app, snap);
+    if status_h > 0 {
+        // A machine without a battery needs no box to say so.
+        let battery_w = if snap.power.battery.is_some() { 50 } else { 0 };
+        let [battery, source] =
+            Layout::horizontal([Constraint::Percentage(battery_w), Constraint::Min(0)])
+                .areas(status);
+        if battery_w > 0 {
+            draw_battery(f, battery, &snap.power, app.graph_style);
+        }
+        draw_status(f, source, &snap.power);
     }
+    if energy_h > 0 {
+        draw_energy(f, energy, app, snap);
+    }
+    draw_thermal(f, thermal, &snap.power, app.graph_style, app.graph_opts());
+}
+
+/// Heat, power and fans over one time axis: whether the fans follow the heat
+/// and the heat follows the power is what one looks for here.
+fn draw_history(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    let h = &app.history;
+    let peak = |r: &crate::collect::Ring<f32>| r.iter().copied().fold(0.0, f32::max);
+    let mut tracks = Vec::new();
+    if let Some(z) = snap.hottest_sensor() {
+        tracks.push(Track {
+            name: "hottest",
+            value: format!("{:.0}\u{b0}", z.temp_c),
+            sub: sensor_name(&z.name),
+            top: "100\u{b0}".into(),
+            series: h.hottest.iter().map(|v| v / 100.0).collect(),
+            color: p::status_warn(),
+        });
+    }
+    if peak(&h.power_w) > 0.0 {
+        let top = crate::ui::dense::nice_ceil(peak(&h.power_w).max(10.0).ceil() as u64) as f32;
+        let w = snap.power.system_power_w;
+        tracks.push(Track {
+            name: "power",
+            value: w.map(|w| format!("{w:.1} W")).unwrap_or_default(),
+            sub: String::new(),
+            top: format!("{top:.0} W"),
+            series: h.power_w.iter().map(|v| v / top).collect(),
+            color: p::brand(),
+        });
+    }
+    if peak(&h.fan_rpm) > 0.0 {
+        let top = crate::ui::dense::nice_ceil(peak(&h.fan_rpm).max(1000.0) as u64) as f32;
+        let rpm = snap.power.fans.iter().map(|f| f.rpm).max();
+        tracks.push(Track {
+            name: "fans",
+            value: rpm.map(|r| r.to_string()).unwrap_or_default(),
+            sub: "rpm, the fastest".into(),
+            top: format!("{top:.0}"),
+            series: h.fan_rpm.iter().map(|v| v / top).collect(),
+            color: p::tx_rate(),
+        });
+    }
+    let len = h.hottest.len();
+    let inner = kit::boxed(f, area, "heat and power", "");
+    if tracks.is_empty() {
+        kit::put(
+            f,
+            inner.x,
+            inner.y,
+            inner.right(),
+            "no temperature, power or fan sensor to draw",
+            kit::muted(),
+        );
+        return;
+    }
+    let n = tracks.len() as u16;
+    let rows = inner.height.saturating_sub(1);
+    let mut y = inner.y;
+    for (i, t) in tracks.iter().enumerate() {
+        let height = rows / n + u16::from((i as u16) < rows % n);
+        kit::track(f, app, Rect { y, height, ..inner }, t);
+        y += height;
+    }
+    let graph = kit::track_graph(inner);
+    let win = app.window(len, graph.width);
+    if y < inner.bottom() {
+        kit::clock_axis(
+            f,
+            app,
+            Rect {
+                y,
+                height: 1,
+                ..graph
+            },
+            &win,
+            len,
+        );
+    }
+}
+
+/// One reading per place, the hottest first: boards report the same spot
+/// several times over, under driver names.
+fn sensors(pwr: &PowerTick) -> Vec<(String, f32)> {
+    let mut out: Vec<(String, f32)> = Vec::new();
+    for z in &pwr.thermal_zones {
+        let name = sensor_name(&z.name);
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, t)) => *t = t.max(z.temp_c),
+            None => out.push((name, z.temp_c)),
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
 }
 
 /// Top processes by estimated power — the per-process slice of the
@@ -369,7 +467,8 @@ fn draw_thermal(
         .split(area);
 
     // Thermal zones.
-    let zones_block = panel(format!("THERMAL ZONES  {}", pwr.thermal_zones.len()));
+    let zones = sensors(pwr);
+    let zones_block = panel(format!("SENSORS  {}", zones.len()));
     let zones_inner = zones_block.inner(cols[0]);
     f.render_widget(zones_block, cols[0]);
 
@@ -392,32 +491,32 @@ fn draw_thermal(
         );
     } else {
         let mut lines = Vec::new();
-        let rendered_rows = pwr.thermal_zones.len();
-        for (i, z) in pwr.thermal_zones.iter().enumerate() {
+        let rendered_rows = zones.len();
+        for (i, (name, temp_c)) in zones.into_iter().enumerate() {
             let row_alpha = if opts.fade {
                 crate::ui::graph::row_fade_alpha(i, rendered_rows)
             } else {
                 1.0
             };
-            let color = if z.temp_c >= 80.0 {
+            let color = if temp_c >= 90.0 {
                 p::status_error()
-            } else if z.temp_c >= 60.0 {
+            } else if temp_c >= 80.0 {
                 p::status_warn()
             } else {
                 p::status_good()
             };
             let bar = block_bar_styled(
-                (z.temp_c / 100.0).clamp(0.0, 1.0),
+                (temp_c / 100.0).clamp(0.0, 1.0),
                 zones_inner.width.saturating_sub(28),
                 color,
                 style,
             );
             let mut spans = vec![
                 Span::styled(
-                    format!("{:<18.18} ", z.name),
+                    format!("{:<18.18} ", name),
                     Style::default().fg(p::text_primary()),
                 ),
-                Span::styled(format!("{:>5.1}°C ", z.temp_c), Style::default().fg(color)),
+                Span::styled(format!("{:>5.1}°C ", temp_c), Style::default().fg(color)),
             ];
             spans.extend(bar.spans);
             let spans = if (row_alpha - 1.0).abs() < f32::EPSILON {
@@ -842,6 +941,26 @@ mod tests {
         assert!(
             text.contains("no throttle"),
             "missing throttle label:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_place_read_several_times_is_one_sensor() {
+        let zone = |name: &str, temp_c| crate::collect::ThermalZone {
+            name: name.into(),
+            temp_c,
+        };
+        let pwr = PowerTick {
+            thermal_zones: vec![
+                zone("nvme Composite", 40.0),
+                zone("k10temp Tctl", 71.0),
+                zone("nvme Sensor 1", 44.0),
+            ],
+            ..PowerTick::default()
+        };
+        assert_eq!(
+            sensors(&pwr),
+            vec![("cpu".to_string(), 71.0), ("disk".to_string(), 44.0)]
         );
     }
 }

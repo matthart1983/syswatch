@@ -5,12 +5,9 @@
 //! it is the deliberate counterpart to the twelve-tab full TUI — a different
 //! product for someone with one machine, not the full tool with tabs hidden.
 //!
-//! It is also the sibling of NetWatch Lite: identical grid geometry, band
-//! rows, table column positions, keys and palette, so muscle memory carries
-//! between them. Only the subject changes (CPU/memory instead of down/up,
-//! processes instead of talkers). **Preserve that symmetry** — the column
-//! constants below are shared with `netwatch`'s `src/ui/lite.rs` and the
-//! reference-size test locks them in place.
+//! It is also the sibling of NetWatch Lite: the same band rows and palette, so
+//! muscle memory carries between them. The table differs, because this one has
+//! programs in it and their history over the session.
 //!
 //! Everything positional lives in this file as a `const`, so a layout change
 //! is a one-line edit rather than a hunt through render code — and the tests
@@ -22,10 +19,13 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, History};
-use crate::collect::{ProcTick, Snapshot};
-use crate::ui::graph;
+use crate::app::App;
+use crate::collect::Snapshot;
+use crate::insights::Severity;
+use crate::programs;
+use crate::ui::headline::moment;
 use crate::ui::palette as p;
+use crate::ui::{graph, kit};
 
 // ── The reference grid ──────────────────────────────────────────────────────
 //
@@ -82,10 +82,6 @@ const _: () = assert!(ROW_FOOTER == GRID_H - 1);
 /// The detail block has to fit in the list it displaces.
 const _: () = assert!(DETAIL_ROWS < PROC_ROWS);
 
-/// Per-row sparkline width. Each column is a *bucket max* over the history,
-/// so a spike anywhere inside a bucket survives the downsample.
-pub const SPARK_W: u16 = 9;
-
 // ── Headline number geometry ────────────────────────────────────────────────
 //
 // The two bright numbers are the only things on their rows that change width,
@@ -107,50 +103,6 @@ pub const MEM_UNIT_X: u16 = 8;
 const _: () = assert!(CPU_VAL_X_END < CPU_UNIT_X);
 const _: () = assert!(MEM_VAL_X_END < MEM_UNIT_X);
 
-// ── Vitals row ──────────────────────────────────────────────────────────────
-
-/// One `label value` pair on the vitals line.
-///
-/// Fixed columns rather than pairs flowed with three spaces between them:
-/// vitals change width constantly in real use (`fan 900rpm` → `fan 1800rpm`),
-/// and a flowed row shifts every label to the right of the one that changed —
-/// worst of all exactly when the machine goes bad. The alert state promises no
-/// layout shift; this is what makes that true.
-pub struct Vital {
-    pub label: &'static str,
-    pub label_x: u16,
-    pub val_x: u16,
-    /// Value field width. Sized to the widest plausible sample.
-    pub w: u16,
-}
-
-pub const VITALS: &[Vital] = &[
-    Vital {
-        label: "temp",
-        label_x: 1,
-        val_x: 6,
-        w: 5, // '100°C'
-    },
-    Vital {
-        label: "fan",
-        label_x: 14,
-        val_x: 18,
-        w: 7, // '4800rpm'
-    },
-    Vital {
-        label: "power",
-        label_x: 28,
-        val_x: 34,
-        w: 4, // '100W'
-    },
-    Vital {
-        label: "disk",
-        label_x: 41,
-        val_x: 46,
-        w: 8, // '999 MB/s' — fmt_rate is capped at 8 columns
-    },
-];
-
 // ── Table columns ───────────────────────────────────────────────────────────
 
 /// One column of the process table at the reference size.
@@ -168,102 +120,62 @@ impl Field {
 }
 
 /// Process table columns at the reference size. Verified by test to tile
-/// without overlap and end exactly on the content edge — and identical to
-/// NetWatch Lite's talker table, which is the whole point of the family.
+/// without overlap and end exactly on the content edge.
 ///
 /// `Layout` generalises these to the real terminal; the headers are read
 /// straight out of here so the two can't disagree about what a column is
 /// called.
 pub const FIELDS: &[Field] = &[
     Field {
-        header: "PROCESS",
+        header: "PROGRAM",
         x: 1,
-        w: 15,
+        w: 24,
     },
     Field {
-        header: "USER",
-        x: 17,
-        w: 22,
+        header: "PROCS",
+        x: 26,
+        w: 5,
     },
     Field {
         header: "CPU",
-        x: 40,
+        x: 32,
         w: 10,
     },
     Field {
         header: "MEM",
-        x: 51,
+        x: 43,
         w: 10,
     },
     Field {
-        header: "THR",
-        x: 62,
-        w: 7,
-    },
-    // The header is a placeholder: the real one is computed from the tick,
-    // because the span this sparkline covers depends on it. See
-    // `spark_header`. Kept the same display width as the widest computed
-    // value so the const layout assertions still describe the real column.
-    Field {
-        header: "···",
-        x: 70,
-        w: SPARK_W,
+        header: "CPU HISTORY",
+        x: 55,
+        w: 24,
     },
 ];
 
-/// The `60s`-style label over the per-process sparkline.
-///
-/// Derived rather than fixed: the sparkline is exactly
-/// [`crate::app::PROC_CPU_SPARK_LEN`] samples deep, so the wall-clock span it
-/// covers is that times the tick. It shipped as a hardcoded `60s`, which was
-/// wrong at every tick — at the 1 Hz default the eight samples are eight
-/// seconds, not sixty. A column that misreports its own time base is worse
-/// than one with no label at all.
-pub fn spark_header(tick_ms: u64) -> String {
-    let secs = (crate::app::PROC_CPU_SPARK_LEN as u64).saturating_mul(tick_ms.max(1)) / 1000;
-    if secs >= 120 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}s", secs.max(1))
-    }
-}
-
 /// Index into [`FIELDS`], so render code names a column rather than counting.
-pub const F_PROCESS: usize = 0;
-pub const F_USER: usize = 1;
+pub const F_PROGRAM: usize = 0;
+pub const F_PROCS: usize = 1;
 pub const F_CPU: usize = 2;
 pub const F_MEM: usize = 3;
-pub const F_THR: usize = 4;
-pub const F_SPARK: usize = 5;
+pub const F_SPARK: usize = 4;
 
-/// The sparkline is the last column and ends exactly on the content edge —
-/// the invariant every right-anchored field in `Layout` is derived from.
+/// The history is the last column and ends exactly on the content edge.
 const _: () = assert!(FIELDS[F_SPARK].x_end() == CONTENT_X + CONTENT_W - 1);
-/// CPU and MEM are the same width; the `w_rate` in render code assumes it.
-const _: () = assert!(FIELDS[F_CPU].w == FIELDS[F_MEM].w);
-
-/// Widths of the fixed-width fields, and the single blank column between them.
-const W_PROCESS: u16 = 15;
-const W_RATE: u16 = 10;
-const W_THR: u16 = 7;
-const FIELD_GAP: u16 = 1;
 
 // ── Footer ──────────────────────────────────────────────────────────────────
 
 /// Keys advertised in the footer.
 ///
-/// Navigation (`↑`/`↓`/`j`/`k`) and `Esc` are deliberately absent: they are
-/// conventions from `less`/`vim`/`top` and live in the `?` overlay instead.
-/// The design handoff claimed "five keybindings" while omitting any way to
-/// move the selection — but the screen has a selected row, a selection tint
-/// and a `↵ detail` action, all meaningless if the selection is fixed. This
-/// is the honest set, and it matches NetWatch Lite exactly.
+/// Moving the selection, `p` and `Esc` are left to the `?` overlay: they are
+/// conventions, and the row has no space for all of them.
 pub const FOOTER_KEYS: &[(&str, &str)] = &[
     ("q", "quit"),
-    ("p", "pause"),
+    ("← →", "step"),
+    ("[ ]", "incident"),
     ("/", "filter"),
     ("↵", "detail"),
-    ("L", "full"),
+    ("V", "view"),
     ("?", "help"),
 ];
 
@@ -293,9 +205,8 @@ pub fn footer_keys_width() -> u16 {
 ///
 /// The `FIELDS` constants describe the 80×24 reference grid; this generalises
 /// them so Lite is a usable mode at any size rather than an 80-column postage
-/// stamp in the corner of a wide terminal. USER absorbs surplus width (it is
-/// the field most often truncated, exactly as HOST is in NetWatch Lite) and
-/// the process list absorbs surplus height.
+/// stamp in the corner of a wide terminal. The history column absorbs surplus
+/// width and the program list surplus height.
 ///
 /// At exactly 80×24 this reproduces `FIELDS` and the row constants
 /// character-for-character — locked by `layout_at_reference_size_matches_spec`.
@@ -303,14 +214,12 @@ pub fn footer_keys_width() -> u16 {
 pub struct Layout {
     pub content_x: u16,
     pub content_w: u16,
-    pub x_process: u16,
-    pub w_process: u16,
-    pub x_user: u16,
-    pub w_user: u16,
+    pub x_program: u16,
+    pub x_procs: u16,
     pub x_cpu: u16,
     pub x_mem: u16,
-    pub x_thr: u16,
     pub x_spark: u16,
+    pub w_spark: u16,
     pub row_procs: u16,
     /// Process rows available with no detail block open.
     pub proc_rows: u16,
@@ -330,18 +239,8 @@ impl Layout {
     pub fn new(area: Rect) -> Self {
         let content_x = area.x + 1;
         let content_w = area.width.saturating_sub(2);
-        let x_end = content_x + content_w.saturating_sub(1);
-
-        // Right-anchored fields, walking leftward from the content edge.
-        let x_spark = (x_end + 1).saturating_sub(SPARK_W);
-        let x_thr = x_spark.saturating_sub(FIELD_GAP + W_THR);
-        let x_mem = x_thr.saturating_sub(FIELD_GAP + W_RATE);
-        let x_cpu = x_mem.saturating_sub(FIELD_GAP + W_RATE);
-
-        // Left-anchored, with USER taking whatever is left in the middle.
-        let x_process = content_x;
-        let x_user = x_process + W_PROCESS + FIELD_GAP;
-        let w_user = x_cpu.saturating_sub(FIELD_GAP).saturating_sub(x_user);
+        let x = |field: usize| area.x + FIELDS[field].x;
+        let x_spark = x(F_SPARK);
 
         let row_footer = (area.y + area.height).saturating_sub(1);
         let row_prompt = row_footer.saturating_sub(1);
@@ -350,14 +249,12 @@ impl Layout {
         Self {
             content_x,
             content_w,
-            x_process,
-            w_process: W_PROCESS,
-            x_user,
-            w_user,
-            x_cpu,
-            x_mem,
-            x_thr,
+            x_program: x(F_PROGRAM),
+            x_procs: x(F_PROCS),
+            x_cpu: x(F_CPU),
+            x_mem: x(F_MEM),
             x_spark,
+            w_spark: (content_x + content_w).saturating_sub(x_spark),
             row_procs,
             proc_rows: row_prompt.saturating_sub(row_procs),
             row_prompt,
@@ -379,133 +276,12 @@ impl Layout {
     }
 }
 
-// ── Alerts ──────────────────────────────────────────────────────────────────
-//
-// The Insights anomaly engine is an explicit non-goal for Lite, so red is
-// driven by a small table of fixed thresholds instead. Red is never
-// decorative: if it is on screen, something is actually wrong — which is only
-// believable if it also never flaps, hence the hysteresis.
-
-/// Consecutive samples a condition must hold before it fires.
-pub const ALERT_FIRE_SAMPLES: u8 = 3;
-/// Consecutive samples below threshold before an alert clears.
-pub const ALERT_CLEAR_SAMPLES: u8 = 5;
-
-/// CPU package temperature at or above which the thermal alert fires.
-pub const TEMP_ALERT_C: f32 = 95.0;
-/// CPU package temperature at or above which the `temp` vital renders red.
+/// Temperature at or above which it renders red.
 pub const TEMP_WARN_C: f32 = 90.0;
-/// Fan RPM at or above which the `fan` vital renders red. A fallback: no
-/// platform we collect from reports a reliable maximum RPM, so this is a
-/// "screaming" threshold rather than a percentage of spec.
+/// Fan RPM at or above which it renders red. A fallback: no platform we
+/// collect from reports a reliable maximum RPM, so this is a "screaming"
+/// threshold rather than a percentage of spec.
 pub const FAN_WARN_RPM: u32 = 4500;
-/// Swap churn (bytes/sec) at or above which the swap alert fires.
-pub const SWAP_ALERT_BPS: f64 = 10.0 * 1024.0 * 1024.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Alert {
-    #[default]
-    None,
-    Thermal,
-    /// Actively paging: swap is churning right now.
-    SwapThrash,
-    /// Out of headroom: the kernel reports critical memory pressure, or a
-    /// large swap file sits under a machine with almost no RAM left.
-    MemoryPressure,
-}
-
-impl Alert {
-    /// The right-aligned verdict on the vitals row.
-    ///
-    /// Paging and starvation get separate verdicts because they are separate
-    /// problems with separate fixes, and because a machine holding a big swap
-    /// file while paging nothing is not "thrashing" — calling it that is how
-    /// a user learns to disbelieve red.
-    pub fn verdict(self) -> &'static str {
-        match self {
-            Alert::None => "all nominal",
-            Alert::Thermal => "cpu thermal throttling",
-            Alert::SwapThrash => "swap thrashing",
-            Alert::MemoryPressure => "memory pressure critical",
-        }
-    }
-
-    pub fn is_alert(self) -> bool {
-        !matches!(self, Alert::None)
-    }
-}
-
-/// Debounce counter for one condition.
-#[derive(Debug, Clone, Copy, Default)]
-struct Hysteresis {
-    above: u8,
-    below: u8,
-    active: bool,
-}
-
-impl Hysteresis {
-    fn update(&mut self, condition: bool) -> bool {
-        if condition {
-            self.below = 0;
-            self.above = self.above.saturating_add(1);
-            if self.above >= ALERT_FIRE_SAMPLES {
-                self.active = true;
-            }
-        } else {
-            self.above = 0;
-            self.below = self.below.saturating_add(1);
-            if self.below >= ALERT_CLEAR_SAMPLES {
-                self.active = false;
-            }
-        }
-        self.active
-    }
-}
-
-/// Per-condition debounce state, advanced once per collected sample.
-///
-/// Lives on `App` rather than being recomputed at render time: render runs
-/// many times per tick, and counting frames instead of samples would make the
-/// debounce window depend on how fast the terminal redraws.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AlertTracker {
-    thermal: Hysteresis,
-    swap: Hysteresis,
-    memory: Hysteresis,
-    active: Alert,
-}
-
-impl AlertTracker {
-    /// Advance one sample. Call once per collected snapshot, not per frame.
-    pub fn update(&mut self, snap: &Snapshot, swap_rate: Option<f64>) {
-        // An unavailable sensor is not trouble — it can never fire an alert.
-        let throttling = snap.power.thermal_throttle_pct.is_some_and(|pct| pct < 100);
-        let hot = cpu_temp_c(snap).is_some_and(|c| c >= TEMP_ALERT_C);
-        let thermal = self.thermal.update(throttling || hot);
-
-        let swap = self
-            .swap
-            .update(swap_rate.is_some_and(|r| r >= SWAP_ALERT_BPS));
-        let memory = self.memory.update(mem_pressure(snap) == Pressure::Critical);
-
-        // One verdict, always. Thermal outranks the memory conditions: it is
-        // the one that damages hardware and throttles everything else. Active
-        // paging outranks mere starvation because it is the acute form.
-        self.active = if thermal {
-            Alert::Thermal
-        } else if swap {
-            Alert::SwapThrash
-        } else if memory {
-            Alert::MemoryPressure
-        } else {
-            Alert::None
-        };
-    }
-
-    pub fn active(&self) -> Alert {
-        self.active
-    }
-}
 
 // ── Reading the snapshot ────────────────────────────────────────────────────
 
@@ -570,25 +346,6 @@ pub fn mem_pressure(snap: &Snapshot) -> Pressure {
     }
 }
 
-/// CPU package temperature, preferring a zone that names itself as the CPU
-/// and falling back to the hottest zone reported.
-pub fn cpu_temp_c(snap: &Snapshot) -> Option<f32> {
-    let named = snap.power.thermal_zones.iter().find(|z| {
-        let n = z.name.to_ascii_lowercase();
-        n.contains("cpu") || n.contains("package") || n.contains("soc") || n.contains("die")
-    });
-    named
-        .map(|z| z.temp_c)
-        .or_else(|| {
-            snap.power
-                .thermal_zones
-                .iter()
-                .map(|z| z.temp_c)
-                .max_by(|a, b| a.total_cmp(b))
-        })
-        .filter(|c| *c > 0.0)
-}
-
 /// Fastest fan currently spinning. One number for a machine that may have
 /// several — the question Lite answers is "are the fans screaming?", not
 /// "which fan".
@@ -609,82 +366,49 @@ pub fn disk_rate(snap: &Snapshot) -> f64 {
     snap.disk_io.read_rate + snap.disk_io.write_rate
 }
 
-/// Swap churn in bytes/sec, from the last two swap samples.
-///
-/// syswatch collects swap *level*, not the kernel's in/out counters, so this
-/// is the absolute change in swap used per second — it catches a machine
-/// actively paging in either direction, which is what "thrashing" means to a
-/// user, without claiming to be a true in+out rate.
-pub fn swap_rate(history: &History, tick_ms: u64) -> Option<f64> {
-    let n = history.swap.len();
-    if n < 2 || tick_ms == 0 {
-        return None;
-    }
-    let last = *history.swap.nth_back(0)?;
-    let prev = *history.swap.nth_back(1)?;
-    let delta = last.abs_diff(prev) as f64;
-    Some(delta / (tick_ms as f64 / 1000.0))
-}
-
-/// One row of the process table.
-#[derive(Debug, Clone)]
+/// One row of the table: a program, or the CPU no listed process accounts for.
+#[derive(Debug, Clone, Default)]
 pub struct LiteProc {
     pub name: String,
     pub user: String,
     pub cpu_pct: f32,
-    pub rss: u64,
-    pub threads: Option<u32>,
-    /// CPU history for the row sparkline, 0..1. May be shorter than
-    /// `SPARK_W` — `bucket_history` handles any sample count.
-    pub history: Vec<f32>,
-    // ── detail-only fields ──
-    pub pid: u32,
-    pub ppid: u32,
-    pub state: char,
-    pub virt: u64,
-    pub io_read_rate: f64,
-    pub io_write_rate: f64,
-    pub start_time: Option<std::time::SystemTime>,
+    pub mem: u64,
+    /// Process ids, busiest first. Empty for the unaccounted row.
+    pub pids: Vec<u32>,
+    /// Stands in for the history on the unaccounted row.
+    pub note: Option<String>,
 }
 
-impl LiteProc {
-    fn from_tick(t: &ProcTick, history: &History) -> Self {
-        let hist = history
-            .proc_cpu_history
-            .get(&t.pid)
-            .map(|r| r.to_vec())
-            .unwrap_or_default();
-        Self {
-            name: t.name.clone(),
-            user: t.user.clone(),
-            cpu_pct: t.cpu_pct,
-            rss: t.mem_rss,
-            threads: t.threads,
-            history: hist,
-            pid: t.pid,
-            ppid: t.ppid,
-            state: t.state,
-            virt: t.mem_virt,
-            io_read_rate: t.io_read_rate,
-            io_write_rate: t.io_write_rate,
-            start_time: t.start_time,
-        }
-    }
-}
-
-/// Top processes by CPU, descending. Lite has exactly one sort order — the
-/// full tool's sort keys are among the things Lite cuts.
-pub fn collect_procs(snap: &Snapshot, history: &History) -> Vec<LiteProc> {
-    let mut rows: Vec<LiteProc> = snap
-        .procs
-        .iter()
-        .map(|t| LiteProc::from_tick(t, history))
+/// Programs by CPU, descending. Lite has exactly one sort order — the full
+/// tool's sort keys are among the things Lite cuts.
+pub fn collect_procs(snap: &Snapshot) -> Vec<LiteProc> {
+    let mut rows: Vec<LiteProc> = programs::group(&snap.procs)
+        .into_iter()
+        .map(|g| LiteProc {
+            user: g.user.unwrap_or_else(|| "several".into()),
+            name: g.name,
+            cpu_pct: g.cpu_pct,
+            mem: g.mem,
+            pids: g.pids,
+            note: None,
+        })
         .collect();
-    rows.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+    if let Some(u) = programs::unlisted(snap) {
+        let at = rows.partition_point(|r| r.cpu_pct > u.cpu_pct);
+        rows.insert(
+            at,
+            LiteProc {
+                name: u.label.into(),
+                cpu_pct: u.cpu_pct,
+                note: Some(u.detail),
+                ..Default::default()
+            },
+        );
+    }
     rows
 }
 
-/// Incremental match against process name **or** user, case-insensitive.
+/// Incremental match against program name **or** user, case-insensitive.
 pub fn filter_procs(procs: Vec<LiteProc>, query: &str) -> Vec<LiteProc> {
     if query.is_empty() {
         return procs;
@@ -787,21 +511,6 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
-/// The time-axis label, derived from the sample window rather than hardcoded.
-///
-/// One chart column is one sample, so the window is exactly as wide as the
-/// chart — at the reference size and a 1 Hz tick that is `78s ago`, not the
-/// `60s ago` of the original design draft, and it changes with the terminal
-/// width and the configured tick.
-pub fn fmt_window(samples: usize, tick_ms: u64) -> String {
-    let secs = (samples as u64).saturating_mul(tick_ms.max(1)) / 1000;
-    if secs >= 120 {
-        format!(" {}m ago ", secs / 60)
-    } else {
-        format!(" {}s ago ", secs.max(1))
-    }
-}
-
 /// Clamp to `w` display columns, dropping from the end.
 pub fn truncate_end(s: &str, w: u16) -> String {
     let w = w as usize;
@@ -841,107 +550,6 @@ fn put_right(f: &mut Frame, x_end: u16, y: u16, s: &str, style: Style) {
     let w = s.width() as u16;
     let x = x_end.saturating_sub(w.saturating_sub(1));
     put(f, x, y, s, style, x_end);
-}
-
-/// Left-pad a history with zeros to exactly `width` samples.
-///
-/// Required before handing data to the graph module: `render_bars` right-aligns
-/// a short series but `render_dots` indexes cells directly and left-aligns it,
-/// so an unpadded series renders in the wrong half of the chart under one style
-/// and not the other.
-fn pad_to_width(data: &[f32], width: usize) -> Vec<f32> {
-    if width == 0 {
-        return Vec::new();
-    }
-    if data.len() >= width {
-        return data[data.len() - width..].to_vec();
-    }
-    let mut out = vec![0.0f32; width - data.len()];
-    out.extend_from_slice(data);
-    out
-}
-
-/// Samples covered by sparkline column `i`, as a half-open range.
-pub fn spark_bucket(i: u16, samples: usize) -> std::ops::Range<usize> {
-    let lo = (i as usize * samples) / SPARK_W as usize;
-    let hi = ((i as usize + 1) * samples) / SPARK_W as usize;
-    lo..hi.max(lo)
-}
-
-/// Collapse a history of any length to exactly [`SPARK_W`] values, taking the
-/// **max** of each bucket so a spike anywhere inside it survives.
-fn bucket_history(data: &[f32]) -> Vec<f32> {
-    (0..SPARK_W)
-        .map(|i| {
-            let b = spark_bucket(i, data.len());
-            data[b.start..b.end.min(data.len())]
-                .iter()
-                .copied()
-                .fold(0.0f32, f32::max)
-        })
-        .collect()
-}
-
-const BLOCK_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-
-/// Draw a multi-row chart.
-///
-/// Under `Dots` this delegates to the shared graph module, whose braille area
-/// plot already resolves vertically. Under `Bars` it does **not**: syswatch's
-/// shared bar renderer deliberately tiles one glyph down every row of a tile
-/// (see `graph::render_bars`), which reads fine on a 3-row KPI cell where the
-/// glyph *is* the value, but turns Lite's tall CPU chart into three identical
-/// stripes.
-///
-/// So Bars stacks here instead — eighths accumulated bottom-up, exactly the
-/// algorithm in the design handoff and exactly what NetWatch Lite's charts do.
-/// Giving CPU three rows is only a claim about importance if those three rows
-/// carry three rows' worth of resolution.
-fn draw_chart(f: &mut Frame, app: &App, area: Rect, samples: &[f32], color: Color) {
-    if area.width == 0 || area.height == 0 || samples.is_empty() {
-        return;
-    }
-    if app.graph_style == graph::GraphStyle::Dots {
-        graph::render(f, area, samples, app.graph_style, color, app.graph_opts());
-        return;
-    }
-
-    let h = area.height as usize;
-    let style = Style::default().fg(color).bg(p::bg());
-    for (i, v) in samples.iter().take(area.width as usize).enumerate() {
-        let x = area.x + i as u16;
-        // Total eighth-rows of fill this column earns across the whole chart.
-        let eighths = (v.clamp(0.0, 1.0) * (h * 8) as f32).round() as usize;
-        for cy in 0..h {
-            let from_bottom = h - 1 - cy;
-            let in_cell = eighths.saturating_sub(from_bottom * 8).min(8);
-            if in_cell == 0 {
-                continue;
-            }
-            if let Some(cell) = f.buffer_mut().cell_mut((x, area.y + cy as u16)) {
-                cell.set_char(BLOCK_GLYPHS[in_cell - 1]);
-                cell.set_style(style);
-            }
-        }
-    }
-}
-
-/// Row sparkline, rendered through the shared graph module so it follows the
-/// app-wide bars/dots setting like every other chart in syswatch. A sparkline
-/// is one row tall, so stacking and tiling are the same thing here.
-fn draw_sparkline(f: &mut Frame, app: &App, x: u16, y: u16, data: &[f32], color: Color) {
-    if data.is_empty() {
-        return;
-    }
-    let bucketed = bucket_history(data);
-    graph::render(
-        f,
-        Rect::new(x, y, SPARK_W, 1),
-        &bucketed,
-        app.graph_style,
-        color,
-        app.graph_opts(),
-    );
 }
 
 /// Paint the theme's background across the whole view.
@@ -992,15 +600,16 @@ pub fn render(f: &mut Frame, app: &App, snap: &Snapshot) {
     let l = Layout::new(area);
     let paused = app.paused;
 
-    let procs = filter_procs(collect_procs(snap, &app.history), &app.lite.filter_text);
+    let all = collect_procs(snap);
+    let total = all.len();
+    let procs = filter_procs(all, &app.lite.filter_text);
     let matched = procs.len();
-    let total = snap.procs.len();
 
-    render_header(f, &l, snap, app, paused);
+    render_header(f, &l, snap, app);
     render_charts(f, &l, snap, app, paused);
     render_axis(f, &l, app);
     render_vitals(f, &l, snap, app);
-    render_table(f, &l, app, &procs, paused);
+    render_table(f, &l, app, snap, &procs, paused);
 
     if app.lite.filter_input {
         render_prompt(f, &l, app, matched, total);
@@ -1019,8 +628,12 @@ fn render_too_small(f: &mut Frame, area: Rect) {
     put(f, x, y, &msg, style, area.x + area.width.saturating_sub(1));
 }
 
-/// Row 0 — name, host, uptime, and exactly one verdict.
-fn render_header(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: bool) {
+fn chart(f: &mut Frame, app: &App, area: Rect, samples: &[f32], color: Color) {
+    graph::render(f, area, samples, app.graph_style, color, app.graph_opts());
+}
+
+/// Row 0 — name, host, uptime, and which moment is on screen.
+fn render_header(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App) {
     let y = l.row_procs - ROW_PROCS + ROW_HEADER;
     let end = l.content_x_end();
 
@@ -1042,68 +655,35 @@ fn render_header(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: 
     put(f, x, y, &host, Style::default().fg(p::status_info()), end);
     x += host.width() as u16;
 
-    let up = format!(" · up {}", fmt_uptime(snap.host.uptime_secs));
-    put(f, x, y, &up, Style::default().fg(p::text_muted()), end);
-
-    // The right side carries one thing. A stopped collector wins, then
-    // paused, then an alert reason, then the load average.
+    let bold = |c| Style::default().fg(c).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(p::text_muted());
+    let mut right: Vec<(String, Style)> = Vec::new();
+    if app.recorder.is_some() {
+        right.push(("REC".into(), bold(p::status_error())));
+    }
     if app.live_state() == crate::app::LiveState::Stalled {
-        put_right(
-            f,
-            end,
-            y,
-            "◆ STALLED",
-            Style::default()
-                .fg(p::status_error())
-                .add_modifier(Modifier::BOLD),
-        );
-        return;
+        right.push(("◆ STALLED".into(), bold(p::status_error())));
+    } else if app.paused {
+        right.push(("◆ PAUSED".into(), bold(p::status_warn())));
     }
-    if paused {
-        put_right(
-            f,
-            end,
-            y,
-            "◆ PAUSED",
-            Style::default()
-                .fg(p::status_warn())
-                .add_modifier(Modifier::BOLD),
-        );
-        return;
+    if let Some(m) = moment(app, snap) {
+        right.push((m, bold(p::text_primary())));
+        right.push(("End newest".into(), dim));
+    }
+    if right.is_empty() || l.content_w >= 100 {
+        right.push((format!("load {:.2}", snap.cpu.load_1), dim));
+    }
+    let w: usize = right.iter().map(|(s, _)| s.width() + 2).sum::<usize>() - 2;
+    let start = (end + 1).saturating_sub(w as u16).max(x + 2);
+    let mut rx = start;
+    for (s, style) in &right {
+        put(f, rx, y, s, *style, end);
+        rx += s.width() as u16 + 2;
     }
 
-    let alert = app.lite.alerts.active();
-    let (dot_color, text, text_color) = if alert.is_alert() {
-        // In alert the load average is replaced by the reason: only one
-        // right-aligned string fits, and the reason is the more actionable.
-        (
-            p::status_error(),
-            alert_reason(snap, alert),
-            p::status_error(),
-        )
-    } else {
-        (
-            p::status_good(),
-            format!("load {:.2}", snap.cpu.load_1),
-            p::text_muted(),
-        )
-    };
-    let total_w = 2 + text.width() as u16;
-    let sx = end + 1 - total_w;
-    put(f, sx, y, "●", Style::default().fg(dot_color), end);
-    put(f, sx + 2, y, &text, Style::default().fg(text_color), end);
-}
-
-/// The short-form reason shown next to the header dot.
-fn alert_reason(snap: &Snapshot, alert: Alert) -> String {
-    match alert {
-        Alert::Thermal => match cpu_temp_c(snap) {
-            Some(c) => format!("{}°C throttling", c.round() as i32),
-            None => "throttling".into(),
-        },
-        Alert::SwapThrash => "swap thrashing".into(),
-        Alert::MemoryPressure => "memory pressure".into(),
-        Alert::None => String::new(),
+    let up = format!(" · up {}", fmt_uptime(snap.host.uptime_secs));
+    if x + (up.width() as u16) < start {
+        put(f, x, y, &up, dim, end);
     }
 }
 
@@ -1122,11 +702,14 @@ fn fmt_uptime(secs: u64) -> String {
 fn render_charts(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: bool) {
     let top = l.row_procs - ROW_PROCS;
     let end = l.content_x_end();
-    let alert = app.lite.alerts.active();
+    let hot = app
+        .displayed_findings()
+        .iter()
+        .any(|i| i.rule == "heat" && i.severity >= Severity::Warn);
 
     let cpu_color = if paused {
         p::separator()
-    } else if alert == Alert::Thermal {
+    } else if hot {
         p::status_error()
     } else {
         p::rx_rate()
@@ -1177,8 +760,7 @@ fn render_charts(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: 
         .iter()
         .map(|v| (*v / 100.0).clamp(0.0, 1.0))
         .collect();
-    let window = l.content_w as usize;
-    let (peak, avg) = peak_avg(&app.history.cpu, window);
+    let (peak, avg) = peak_avg(app, &app.history.cpu, l.content_w);
     let cores = if snap.host.cpu_cores > 0 {
         snap.host.cpu_cores as usize
     } else {
@@ -1191,11 +773,11 @@ fn render_charts(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: 
         &format!("peak {}  avg {}  {} cores", peak, avg, cores),
         dim,
     );
-    draw_chart(
+    chart(
         f,
         app,
         Rect::new(l.content_x, top + ROW_CPU_CHART, l.content_w, CPU_CHART_H),
-        &pad_to_width(&cpu_hist, window),
+        &cpu_hist,
         cpu_color,
     );
 
@@ -1237,23 +819,20 @@ fn render_charts(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App, paused: 
     );
 
     let mem_hist: Vec<f32> = app.history.mem.iter().map(|v| v.clamp(0.0, 1.0)).collect();
-    draw_chart(
+    chart(
         f,
         app,
         Rect::new(l.content_x, top + ROW_MEM_CHART, l.content_w, MEM_CHART_H),
-        &pad_to_width(&mem_hist, window),
+        &mem_hist,
         mem_color,
     );
 }
 
-/// Peak and average over the last `window` samples, as rounded percentages.
-fn peak_avg(ring: &crate::collect::Ring<f32>, window: usize) -> (u32, u32) {
+/// Peak and average of the samples a chart `width` wide shows, as rounded
+/// percentages.
+fn peak_avg(app: &App, ring: &crate::collect::Ring<f32>, width: u16) -> (u32, u32) {
     let all = ring.to_vec();
-    let slice = if all.len() > window {
-        &all[all.len() - window..]
-    } else {
-        &all[..]
-    };
+    let slice = app.window(all.len(), width).slice(&all);
     if slice.is_empty() {
         return (0, 0);
     }
@@ -1262,172 +841,75 @@ fn peak_avg(ring: &crate::collect::Ring<f32>, window: usize) -> (u32, u32) {
     (peak.round() as u32, avg.round() as u32)
 }
 
-/// Row 9 — the shared time axis.
-/// How far back the leftmost chart column actually reaches.
-///
-/// Measured from the recorded sample timestamps rather than multiplying the
-/// configured tick by the sample count, because the tick is a target the
-/// collector does not always meet: on a busy machine, or at an aggressive
-/// `--tick`, a sample can cost more than the interval asked for and the loop
-/// simply runs late. Multiplying then under-reports the window — a 250ms tick
-/// that really costs ~420ms labels 22 seconds of history as "13s ago".
-///
-/// Falls back to the tick estimate when there aren't two timestamps to
-/// subtract, or when they're non-monotonic (a wall-clock adjustment mid-run).
-fn window_label(history: &crate::app::History, tick_ms: u64, samples: usize) -> String {
-    let measured = (|| {
-        let newest = history.session.nth_back(0)?;
-        let oldest = history.session.nth_back(samples.checked_sub(1)?)?;
-        let secs = newest.t.duration_since(oldest.t).ok()?.as_secs();
-        (secs > 0).then_some(secs)
-    })();
-    match measured {
-        Some(secs) if secs >= 120 => format!(" {}m ago ", secs / 60),
-        Some(secs) => format!(" {}s ago ", secs),
-        None => fmt_window(samples, tick_ms),
-    }
-}
-
+/// Row 9 — the time axis both charts share.
 fn render_axis(f: &mut Frame, l: &Layout, app: &App) {
     let y = l.row_procs - ROW_PROCS + ROW_AXIS;
-    let end = l.content_x_end();
     let rule: String = "─".repeat(l.content_w as usize);
-    put(
-        f,
-        l.content_x,
-        y,
-        &rule,
-        Style::default().fg(p::separator()),
-        end,
-    );
-
-    // The window is however many samples we actually have, capped at the
-    // chart width — so a freshly-started syswatch says `12s ago`, not `78s`.
-    let samples = app.history.cpu.len().min(l.content_w as usize);
-    let dim = Style::default().fg(p::text_muted());
-    put(
-        f,
-        l.content_x,
-        y,
-        &window_label(&app.history, app.user_config.tick_ms, samples),
-        dim,
-        end,
-    );
-    put_right(f, end, y, " now ", dim);
+    let style = Style::default().fg(p::separator());
+    put(f, l.content_x, y, &rule, style, l.content_x_end());
+    let len = app.history.cpu.len();
+    let win = app.window(len, l.content_w);
+    kit::clock_axis(f, app, Rect::new(l.content_x, y, l.content_w, 1), &win, len);
 }
 
-/// Row 10 — four vitals at fixed columns, plus the verdict.
+/// Row 10 — what is going on, then the readings that have no chart.
 fn render_vitals(f: &mut Frame, l: &Layout, snap: &Snapshot, app: &App) {
     let y = l.row_procs - ROW_PROCS + ROW_VITALS;
-    let end = l.content_x_end();
-    let dim = Style::default().fg(p::text_muted());
-
-    let temp = cpu_temp_c(snap);
-    let fan = fan_rpm(snap);
-    let values = [
-        (fmt_temp(temp), temp.is_some_and(|c| c >= TEMP_WARN_C)),
-        (fmt_fan(fan), fan.is_some_and(|r| r >= FAN_WARN_RPM)),
-        // Package TDP isn't collected on any platform we support, so power
-        // has no threshold to be red against. It stays informational.
-        (fmt_power(power_w(snap)), false),
-        // Disk throughput is informational by design: a machine reading fast
-        // is a machine working, not a machine in trouble.
-        (fmt_rate(disk_rate(snap)), false),
-    ];
-
-    for (vital, (value, bad)) in VITALS.iter().zip(values.iter()) {
-        let lx = l.content_x + vital.label_x - CONTENT_X;
-        let vx = l.content_x + vital.val_x - CONTENT_X;
-        put(f, lx, y, vital.label, dim, end);
-        let style = Style::default().fg(if *bad {
+    let style = |bad| {
+        Style::default().fg(if bad {
             p::status_error()
         } else {
             p::text_primary()
-        });
-        // Pad to the fixed field width so a shorter value can't let the
-        // previous frame's characters show through.
-        put(
-            f,
-            vx,
-            y,
-            &format!("{:<width$}", value, width = vital.w as usize),
-            style,
-            end,
-        );
+        })
+    };
+    // A sensor this machine doesn't have takes no room.
+    let mut readings: Vec<(String, Style)> = Vec::new();
+    if let Some(c) = snap.hottest_sensor().map(|z| z.temp_c) {
+        readings.push((fmt_temp(Some(c)), style(c >= TEMP_WARN_C)));
     }
-
-    let alert = app.lite.alerts.active();
-    put_right(
-        f,
-        end,
-        y,
-        alert.verdict(),
-        Style::default().fg(if alert.is_alert() {
-            p::status_error()
-        } else {
-            p::separator()
-        }),
-    );
+    if let Some(r) = fan_rpm(snap) {
+        readings.push((fmt_fan(Some(r)), style(r >= FAN_WARN_RPM)));
+    }
+    if let Some(w) = power_w(snap) {
+        readings.push((fmt_power(Some(w)), style(false)));
+    }
+    if l.content_w >= 100 {
+        readings.push((format!("disk {}", fmt_rate(disk_rate(snap))), style(false)));
+    }
+    let w: u16 = readings.iter().map(|(s, _)| s.width() as u16 + 3).sum();
+    let mut x = (l.content_x + l.content_w).saturating_sub(w);
+    let line = Rect::new(l.content_x, y, x.saturating_sub(l.content_x), 1);
+    for (s, style) in &readings {
+        put(f, x + 3, y, s, *style, l.content_x_end());
+        x += s.width() as u16 + 3;
+    }
+    crate::ui::chrome::status_line(f, line, app, snap);
 }
 
-/// Rows 12–21 — the process table, and the detail block when open.
-fn render_table(f: &mut Frame, l: &Layout, app: &App, procs: &[LiteProc], paused: bool) {
+/// Rows 12–21 — the program table, and the detail block when open.
+fn render_table(
+    f: &mut Frame,
+    l: &Layout,
+    app: &App,
+    snap: &Snapshot,
+    procs: &[LiteProc],
+    paused: bool,
+) {
     let top = l.row_procs - ROW_PROCS;
     let end = l.content_x_end();
     let dim = Style::default().fg(p::text_muted());
 
     // Header row, at the same positions as the data.
     let head_y = top + ROW_TABLE_HEAD;
-    put(
-        f,
-        l.x_process,
-        head_y,
-        &format!("{:<w$}", FIELDS[F_PROCESS].header, w = l.w_process as usize),
-        dim,
-        end,
-    );
-    put(
-        f,
-        l.x_user,
-        head_y,
-        &format!("{:<w$}", FIELDS[F_USER].header, w = l.w_user as usize),
-        dim,
-        end,
-    );
-    let w_rate = FIELDS[F_CPU].w as usize;
-    let w_thr = FIELDS[F_THR].w as usize;
-    put(
-        f,
-        l.x_cpu,
-        head_y,
-        &format!("{:>w$}", FIELDS[F_CPU].header, w = w_rate),
-        dim,
-        end,
-    );
-    put(
-        f,
-        l.x_mem,
-        head_y,
-        &format!("{:>w$}", FIELDS[F_MEM].header, w = w_rate),
-        dim,
-        end,
-    );
-    put(
-        f,
-        l.x_thr,
-        head_y,
-        &format!("{:>w$}", FIELDS[F_THR].header, w = w_thr),
-        dim,
-        end,
-    );
-    put(
-        f,
-        l.x_spark,
-        head_y,
-        &spark_header(app.user_config.tick_ms),
-        dim,
-        end,
-    );
+    let xs = [l.x_program, l.x_procs, l.x_cpu, l.x_mem, l.x_spark];
+    for (i, (field, x)) in FIELDS.iter().zip(xs).enumerate() {
+        let text = if i == F_PROGRAM || i == F_SPARK {
+            field.header.to_string()
+        } else {
+            format!("{:>w$}", field.header, w = field.w as usize)
+        };
+        put(f, x, head_y, &text, dim, end);
+    }
 
     let rule: String = "─".repeat(l.content_w as usize);
     put(
@@ -1457,6 +939,16 @@ fn render_table(f: &mut Frame, l: &Layout, app: &App, procs: &[LiteProc], paused
         p::status_info()
     };
 
+    let win = app.session_window(l.w_spark);
+    let on_screen = procs.iter().skip(offset).take(visible);
+    let names: crate::collect::QuickSet<&str> =
+        on_screen.clone().map(|r| r.name.as_str()).collect();
+    let series =
+        app.history
+            .proc_series(&win, |t| names.get(t.name.as_str()).copied(), |t| t.cpu_pct);
+    let scale = kit::top_of(on_screen.filter_map(|r| series.get(r.name.as_str())), 100.0);
+    let w = |field: usize| FIELDS[field].w as usize;
+
     for (i, proc) in procs.iter().skip(offset).take(visible).enumerate() {
         let idx = offset + i;
         let y = l.row_procs + i as u16;
@@ -1465,69 +957,64 @@ fn render_table(f: &mut Frame, l: &Layout, app: &App, procs: &[LiteProc], paused
             tint_row(f, l, y, p::selection_bg());
         }
 
-        put(
-            f,
-            l.x_process,
-            y,
-            &format!(
-                "{:<w$}",
-                truncate_end(&proc.name, l.w_process),
-                w = l.w_process as usize
-            ),
-            Style::default().fg(p::text_primary()),
-            end,
-        );
-        put(
-            f,
-            l.x_user,
-            y,
-            &format!(
-                "{:<w$}",
-                truncate_end(&proc.user, l.w_user),
-                w = l.w_user as usize
-            ),
-            dim,
-            end,
-        );
-
-        // Yellow above 10% — the one transient use of attention color in the
-        // table. Not red: a busy process is not a broken machine.
-        let hot = proc.cpu_pct > 10.0;
+        // Yellow above one tenth of a core — the one use of attention color in
+        // the table. Not red: a busy program is not a broken machine.
         let cpu_style = Style::default().fg(if paused {
             p::separator()
-        } else if hot {
+        } else if proc.cpu_pct > 10.0 {
             p::status_warn()
         } else {
             cpu_color
         });
+        let cpu = match proc.cpu_pct {
+            v if v < 0.05 => String::new(),
+            v => format!("{v:.1}%"),
+        };
         put(
             f,
             l.x_cpu,
             y,
-            &format!("{:>w$}", format!("{:.1}%", proc.cpu_pct), w = w_rate),
+            &format!("{:>w$}", cpu, w = w(F_CPU)),
             cpu_style,
+            end,
+        );
+        if let Some(note) = &proc.note {
+            put(f, l.x_program, y, &proc.name, dim, l.x_cpu + 2);
+            put(f, l.x_mem + 2, y, note, dim, end);
+            continue;
+        }
+        put(
+            f,
+            l.x_program,
+            y,
+            &truncate_end(&proc.name, FIELDS[F_PROGRAM].w),
+            Style::default().fg(p::text_primary()),
+            end,
+        );
+        let count = proc.pids.len().to_string();
+        put(
+            f,
+            l.x_procs,
+            y,
+            &format!("{:>w$}", count, w = w(F_PROCS)),
+            dim,
             end,
         );
         put(
             f,
             l.x_mem,
             y,
-            &format!("{:>w$}", fmt_bytes(proc.rss), w = w_rate),
+            &format!("{:>w$}", fmt_bytes(proc.mem), w = w(F_MEM)),
             Style::default().fg(mem_color),
             end,
         );
-        let thr = proc
-            .threads
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| UNAVAILABLE.into());
-        put(f, l.x_thr, y, &format!("{:>w$}", thr, w = w_thr), dim, end);
-
-        draw_sparkline(
+        kit::spark(
             f,
             app,
-            l.x_spark,
-            y,
-            &proc.history,
+            Rect::new(l.x_spark, y, l.w_spark, 1),
+            series.get(proc.name.as_str()),
+            &win,
+            scale,
             if is_sel { cpu_color } else { p::separator() },
         );
     }
@@ -1536,14 +1023,14 @@ fn render_table(f: &mut Frame, l: &Layout, app: &App, procs: &[LiteProc], paused
         if let Some(proc) = procs.get(app.lite.selected) {
             let rendered = procs.len().saturating_sub(offset).min(visible) as u16;
             let y = l.row_procs + rendered;
-            render_detail(f, l, proc, y);
+            render_detail(f, l, snap, proc, y);
         }
     }
 }
 
 /// The three-row expansion under the list. Progressive disclosure: this is
 /// what replaces the full TUI's entire Procs tab.
-fn render_detail(f: &mut Frame, l: &Layout, proc: &LiteProc, y: u16) {
+fn render_detail(f: &mut Frame, l: &Layout, snap: &Snapshot, row: &LiteProc, y: u16) {
     let end = l.content_x_end();
     let dim = Style::default().fg(p::text_muted());
     put(
@@ -1555,49 +1042,43 @@ fn render_detail(f: &mut Frame, l: &Layout, proc: &LiteProc, y: u16) {
         end,
     );
 
-    let x = l.content_x + 5;
-    put(
-        f,
-        x,
-        y,
-        &format!(
-            "pid {}   ppid {}   state {}   user {}",
-            proc.pid, proc.ppid, proc.state, proc.user
-        ),
-        dim,
-        end,
-    );
-    put(
-        f,
-        x,
-        y + 1,
-        &format!(
-            "rss {}   virt {}   read {}   write {}",
-            fmt_bytes(proc.rss),
-            fmt_bytes(proc.virt),
-            fmt_rate(proc.io_read_rate),
-            fmt_rate(proc.io_write_rate),
-        ),
-        dim,
-        end,
-    );
-    let threads = proc
-        .threads
-        .map(|t| format!("{} threads", t))
-        .unwrap_or_else(|| "threads --".into());
-    put(
-        f,
-        x,
-        y + 2,
-        &format!(
-            "started {}   cpu {:.1}%   {}",
-            fmt_started(proc.start_time),
-            proc.cpu_pct,
-            threads
-        ),
-        dim,
-        end,
-    );
+    // The busiest of its processes speaks for the program.
+    let tick = |pid: &u32| snap.procs.iter().find(|t| t.pid == *pid);
+    let lines = match row.pids.first().and_then(tick) {
+        None => vec![
+            format!("{:.1} cores went to {}", row.cpu_pct / 100.0, row.name),
+            "The process list is read every few seconds; these came and".into(),
+            "went in between.".into(),
+        ],
+        Some(t) => {
+            let first = match row.pids.len() {
+                1 => format!("pid {}   ppid {}   state {}", t.pid, t.ppid, t.state),
+                n => format!("{n} processes, busiest pid {}   state {}", t.pid, t.state),
+            };
+            let threads = t
+                .threads
+                .map(|n| format!("{n} threads"))
+                .unwrap_or_else(|| "threads --".into());
+            vec![
+                format!("{first}   user {}", row.user),
+                format!(
+                    "rss {}   virt {}   read {}   write {}",
+                    fmt_bytes(t.mem_rss),
+                    fmt_bytes(t.mem_virt),
+                    fmt_rate(t.io_read_rate),
+                    fmt_rate(t.io_write_rate),
+                ),
+                format!(
+                    "started {}   cpu {:.1}%   {threads}",
+                    fmt_started(t.start_time),
+                    t.cpu_pct,
+                ),
+            ]
+        }
+    };
+    for (i, line) in lines.iter().enumerate() {
+        put(f, l.content_x + 5, y + i as u16, line, dim, end);
+    }
 }
 
 fn fmt_started(t: Option<std::time::SystemTime>) -> String {
@@ -1710,15 +1191,6 @@ mod tests {
         let l = Layout::new(reference());
         assert_eq!(l.content_x, CONTENT_X);
         assert_eq!(l.content_w, CONTENT_W);
-        // The column positions the handoff calls authoritative, and which
-        // NetWatch Lite shares character-for-character.
-        assert_eq!(l.x_process, 1);
-        assert_eq!(l.x_user, 17);
-        assert_eq!(l.w_user, 22);
-        assert_eq!(l.x_cpu, 40);
-        assert_eq!(l.x_mem, 51);
-        assert_eq!(l.x_thr, 62);
-        assert_eq!(l.x_spark, 70);
         assert_eq!(l.row_procs, ROW_PROCS);
         assert_eq!(l.proc_rows, PROC_ROWS);
         assert_eq!(l.row_prompt, ROW_PROMPT);
@@ -1729,70 +1201,9 @@ mod tests {
     #[test]
     fn layout_columns_match_the_fields_table() {
         let l = Layout::new(reference());
-        let xs = [l.x_process, l.x_user, l.x_cpu, l.x_mem, l.x_thr, l.x_spark];
+        let xs = [l.x_program, l.x_procs, l.x_cpu, l.x_mem, l.x_spark];
         for (f, x) in FIELDS.iter().zip(xs.iter()) {
             assert_eq!(f.x, *x, "field {} moved", f.header);
-        }
-    }
-
-    #[test]
-    fn wide_terminal_gives_the_surplus_to_user() {
-        let l = Layout::new(Rect::new(0, 0, 160, 40));
-        assert_eq!(l.content_w, 158);
-        assert_eq!(l.x_process, 1);
-        assert_eq!(l.w_process, W_PROCESS);
-        // Everything right of USER keeps its width; USER absorbs the rest.
-        assert_eq!(l.x_spark, 158 + 1 - SPARK_W + 1 - 1);
-        assert_eq!(l.content_x_end() - l.x_spark + 1, SPARK_W);
-        assert!(l.w_user > 22, "USER should absorb the surplus width");
-        // And the list absorbs the surplus height.
-        assert!(l.proc_rows > PROC_ROWS);
-    }
-
-    #[test]
-    fn footer_fits_beside_the_version_at_the_reference_size() {
-        let keys = footer_keys_width();
-        let version = footer_version().width() as u16;
-        assert!(
-            keys + 1 + version <= CONTENT_W,
-            "footer keys ({}) + version ({}) overflow {} columns",
-            keys,
-            version,
-            CONTENT_W
-        );
-    }
-
-    #[test]
-    fn vitals_fields_do_not_collide_and_leave_room_for_the_verdict() {
-        let mut prev_end = 0;
-        for v in VITALS {
-            assert!(v.label_x > prev_end, "vital {} collides", v.label);
-            let label_end = v.label_x + v.label.width() as u16 - 1;
-            assert!(
-                v.val_x > label_end,
-                "vital {} value overlaps its label",
-                v.label
-            );
-            prev_end = v.val_x + v.w - 1;
-        }
-        // Every verdict must fit right-aligned after the last vital — not
-        // just the one that happens to be longest today.
-        for alert in [
-            Alert::None,
-            Alert::Thermal,
-            Alert::SwapThrash,
-            Alert::MemoryPressure,
-        ] {
-            let verdict = alert.verdict().width() as u16;
-            let verdict_start = CONTENT_X + CONTENT_W - verdict;
-            assert!(
-                verdict_start > prev_end + 1,
-                "{:?} verdict {:?} starts at {} but vitals end at {} — they need a blank column between them",
-                alert,
-                alert.verdict(),
-                verdict_start,
-                prev_end
-            );
         }
     }
 
@@ -1820,53 +1231,6 @@ mod tests {
     }
 
     #[test]
-    fn paging_and_starvation_get_different_verdicts() {
-        // A machine holding a big swap file while paging nothing is starved,
-        // not thrashing. Saying "thrashing" is how red stops being believed.
-        let mut snap = Snapshot::default();
-        snap.mem.total_bytes = 18 * 1_073_741_824;
-        snap.mem.available_bytes = 1_073_741_824; // <10% headroom
-        snap.mem.swap_used_bytes = 13 * 1_073_741_824;
-        assert_eq!(mem_pressure(&snap), Pressure::Critical);
-
-        let mut starved = AlertTracker::default();
-        for _ in 0..ALERT_FIRE_SAMPLES {
-            starved.update(&snap, Some(0.0)); // critical, but not paging
-        }
-        assert_eq!(starved.active(), Alert::MemoryPressure);
-        assert_eq!(starved.active().verdict(), "memory pressure critical");
-
-        // Actively paging is the acute form and outranks it.
-        let mut thrashing = AlertTracker::default();
-        for _ in 0..ALERT_FIRE_SAMPLES {
-            thrashing.update(&snap, Some(SWAP_ALERT_BPS * 2.0));
-        }
-        assert_eq!(thrashing.active(), Alert::SwapThrash);
-    }
-
-    #[test]
-    fn swap_rate_is_measured_against_the_tick() {
-        let mut h = History::new(10);
-        let mut snap = Snapshot::default();
-        snap.mem.swap_used_bytes = 100 * 1_048_576;
-        h.push(&snap);
-        snap.mem.swap_used_bytes = 120 * 1_048_576; // +20 MB
-        h.push(&snap);
-
-        // 20 MB in one second.
-        let r = swap_rate(&h, 1000).unwrap();
-        assert!((r - 20.0 * 1_048_576.0).abs() < 1.0, "got {}", r);
-        // The same delta over two seconds is half the rate — the threshold
-        // has to mean the same thing at any configured tick.
-        let r2 = swap_rate(&h, 2000).unwrap();
-        assert!((r2 - 10.0 * 1_048_576.0).abs() < 1.0, "got {}", r2);
-        // Swap being freed is churn too, not a negative rate.
-        snap.mem.swap_used_bytes = 0;
-        h.push(&snap);
-        assert!(swap_rate(&h, 1000).unwrap() > 0.0);
-    }
-
-    #[test]
     fn headline_numbers_never_reach_their_units() {
         // The whole point of the fixed widths: no value can push the unit.
         for pct in [0.0f32, 7.4, 24.0, 99.6, 100.0] {
@@ -1877,97 +1241,6 @@ mod tests {
             let s = fmt_mem_gb((gb * 1_073_741_824.0) as u64);
             assert_eq!(s.width(), 4, "mem {} rendered as {:?}", gb, s);
         }
-    }
-
-    #[test]
-    fn vital_values_fit_their_fields() {
-        let cases: [(usize, String); 4] = [
-            (0, fmt_temp(Some(100.0))),
-            (1, fmt_fan(Some(4800))),
-            (2, fmt_power(Some(100.0))),
-            (3, fmt_rate(1024.0 * 1024.0 * 1024.0)),
-        ];
-        for (i, value) in cases {
-            assert!(
-                value.width() <= VITALS[i].w as usize,
-                "{} needs {} columns but {} is {} wide",
-                value,
-                value.width(),
-                VITALS[i].label,
-                VITALS[i].w
-            );
-        }
-        // And the unavailable marker fits everywhere.
-        for v in VITALS {
-            assert!(UNAVAILABLE.width() <= v.w as usize);
-        }
-    }
-
-    #[test]
-    fn alerts_need_three_samples_to_fire_and_five_to_clear() {
-        let mut h = Hysteresis::default();
-        assert!(!h.update(true));
-        assert!(!h.update(true));
-        assert!(h.update(true), "third consecutive sample should fire");
-        // One good sample must not clear it.
-        assert!(h.update(false));
-        assert!(h.update(false));
-        assert!(h.update(false));
-        assert!(h.update(false));
-        assert!(!h.update(false), "fifth quiet sample should clear");
-    }
-
-    #[test]
-    fn an_alternating_condition_never_fires() {
-        // The reason hysteresis exists: a machine sitting on a threshold
-        // must not flap red, or nobody believes red again.
-        let mut h = Hysteresis::default();
-        for i in 0..50 {
-            assert!(!h.update(i % 2 == 0), "flapped on sample {}", i);
-        }
-    }
-
-    #[test]
-    fn missing_sensors_never_raise_an_alert() {
-        let mut t = AlertTracker::default();
-        let snap = Snapshot::default(); // no thermal zones, no throttle flag
-        for _ in 0..10 {
-            t.update(&snap, None);
-        }
-        assert_eq!(t.active(), Alert::None);
-    }
-
-    #[test]
-    fn a_throttle_flag_fires_thermal() {
-        let mut t = AlertTracker::default();
-        let mut snap = Snapshot::default();
-        snap.power.thermal_throttle_pct = Some(70);
-        for _ in 0..ALERT_FIRE_SAMPLES {
-            t.update(&snap, None);
-        }
-        assert_eq!(t.active(), Alert::Thermal);
-        assert_eq!(t.active().verdict(), "cpu thermal throttling");
-    }
-
-    #[test]
-    fn thermal_outranks_swap() {
-        let mut t = AlertTracker::default();
-        let mut snap = Snapshot::default();
-        snap.power.thermal_throttle_pct = Some(50);
-        for _ in 0..ALERT_FIRE_SAMPLES {
-            t.update(&snap, Some(SWAP_ALERT_BPS * 2.0));
-        }
-        assert_eq!(t.active(), Alert::Thermal);
-    }
-
-    #[test]
-    fn window_label_is_derived_from_samples_and_tick() {
-        // The reference grid at 1 Hz — 78 columns, one sample each.
-        assert_eq!(fmt_window(78, 1000), " 78s ago ");
-        // A freshly-started syswatch says what it actually has.
-        assert_eq!(fmt_window(12, 1000), " 12s ago ");
-        // A slower tick covers more wall-clock in the same columns.
-        assert_eq!(fmt_window(78, 2000), " 2m ago ");
     }
 
     /// Lite must sit on the theme's background, not the terminal's — otherwise
@@ -2010,121 +1283,12 @@ mod tests {
         crate::ui::theme::set_by_name("dark");
     }
 
-    /// The axis window must measure the history it is labelling, not restate
-    /// the tick that was asked for. A collector that can't keep up with an
-    /// aggressive `--tick` runs late, and multiplying count by interval then
-    /// under-reports the window by however far behind it fell.
-    #[test]
-    fn window_label_measures_real_elapsed_time_not_the_requested_tick() {
-        use std::time::Duration;
-
-        // Asked for 4 Hz, but each sample really cost 500ms — so the loop
-        // ran late and the history spans twice what the tick implies.
-        let mut h = crate::app::History::new(120);
-        let base = std::time::SystemTime::UNIX_EPOCH;
-        for i in 0..40u64 {
-            h.push(&Snapshot {
-                t: base + Duration::from_millis(i * 500),
-                ..Default::default()
-            });
-        }
-
-        // 40 samples, 39 gaps of 500ms = 19s of real history. The tick
-        // estimate would have claimed 40 * 250ms = 10s.
-        assert_eq!(window_label(&h, 250, 40), " 19s ago ");
-        assert_eq!(
-            fmt_window(40, 250),
-            " 10s ago ",
-            "precondition: the estimate really is the wrong answer here"
-        );
-
-        // A partial window measures only the columns actually shown.
-        assert_eq!(window_label(&h, 250, 11), " 5s ago ");
-    }
-
-    /// With nothing to subtract, fall back rather than render a bare "0s".
-    #[test]
-    fn window_label_falls_back_before_two_samples_exist() {
-        let mut h = crate::app::History::new(120);
-        assert_eq!(window_label(&h, 1000, 0), fmt_window(0, 1000));
-
-        h.push(&Snapshot::default());
-        assert_eq!(window_label(&h, 1000, 1), fmt_window(1, 1000));
-    }
-
-    /// The sparkline column header must describe the span it actually shows.
-    /// It shipped as a hardcoded "60s" against an 8-sample ring — wrong at
-    /// every tick, and most visibly at the 1 Hz default.
-    #[test]
-    fn spark_header_tracks_the_tick_and_the_ring_depth() {
-        // Tied to the ring, not to a number typed twice: if the depth
-        // changes, this test follows it rather than going quietly stale.
-        let depth = crate::app::PROC_CPU_SPARK_LEN as u64;
-        assert_eq!(spark_header(1000), format!("{depth}s"));
-        assert_eq!(spark_header(500), format!("{}s", depth / 2));
-        assert_eq!(spark_header(60_000), format!("{}m", depth));
-
-        // Never wider than the column it labels, at any tick.
-        for tick in [50, 250, 1000, 2000, 10_000, 600_000] {
-            assert!(
-                spark_header(tick).width() <= SPARK_W as usize,
-                "header for tick {tick} overflows the sparkline column"
-            );
-        }
-        // And never empty, however fast the tick.
-        assert_eq!(spark_header(1), "1s");
-    }
-
-    #[test]
-    fn spark_buckets_tile_the_whole_history() {
-        for samples in [1usize, 8, 9, 60, 78, 120] {
-            let mut prev_end = 0;
-            for i in 0..SPARK_W {
-                let b = spark_bucket(i, samples);
-                assert_eq!(b.start, prev_end, "gap before bucket {}", i);
-                prev_end = b.end;
-            }
-            assert_eq!(prev_end, samples, "buckets dropped tail samples");
-        }
-    }
-
-    #[test]
-    fn bucketing_keeps_spikes() {
-        // A single spike anywhere must survive the downsample — that is the
-        // whole reason buckets take the max rather than sampling.
-        let mut data = vec![0.0f32; 60];
-        data[37] = 1.0;
-        let bucketed = bucket_history(&data);
-        assert_eq!(bucketed.len(), SPARK_W as usize);
-        assert!(bucketed.contains(&1.0), "the spike vanished");
-    }
-
-    #[test]
-    fn padding_right_aligns_now_on_the_chart_edge() {
-        let data = [0.1f32, 0.2, 0.3];
-        let padded = pad_to_width(&data, 6);
-        assert_eq!(padded, vec![0.0, 0.0, 0.0, 0.1, 0.2, 0.3]);
-        // Longer than the chart keeps the newest samples.
-        let long: Vec<f32> = (0..10).map(|i| i as f32).collect();
-        assert_eq!(pad_to_width(&long, 3), vec![7.0, 8.0, 9.0]);
-    }
-
     #[test]
     fn filter_matches_name_or_user() {
         let mk = |name: &str, user: &str| LiteProc {
             name: name.into(),
             user: user.into(),
-            cpu_pct: 0.0,
-            rss: 0,
-            threads: None,
-            history: Vec::new(),
-            pid: 1,
-            ppid: 0,
-            state: 'R',
-            virt: 0,
-            io_read_rate: 0.0,
-            io_write_rate: 0.0,
-            start_time: None,
+            ..Default::default()
         };
         let procs = vec![
             mk("firefox", "jules"),
@@ -2205,29 +1369,6 @@ mod tests {
     }
 
     #[test]
-    fn cpu_temp_prefers_a_named_zone_over_the_hottest() {
-        let mut snap = Snapshot::default();
-        snap.power.thermal_zones = vec![
-            crate::collect::ThermalZone {
-                name: "GPU".into(),
-                temp_c: 88.0,
-            },
-            crate::collect::ThermalZone {
-                name: "CPU package".into(),
-                temp_c: 61.0,
-            },
-        ];
-        assert_eq!(cpu_temp_c(&snap), Some(61.0));
-
-        // With nothing named, the hottest zone stands in.
-        snap.power.thermal_zones = vec![crate::collect::ThermalZone {
-            name: "TZ0".into(),
-            temp_c: 44.0,
-        }];
-        assert_eq!(cpu_temp_c(&snap), Some(44.0));
-    }
-
-    #[test]
     fn truncation_is_display_width_aware() {
         assert_eq!(truncate_end("firefox", 15), "firefox");
         assert_eq!(truncate_end("com.apple.WebKit.WebContent", 10).width(), 10);
@@ -2238,24 +1379,32 @@ mod tests {
     }
 
     #[test]
-    fn processes_sort_by_cpu_descending() {
-        let snap = Snapshot {
-            procs: vec![
-                ProcTick {
-                    name: "quiet".into(),
-                    cpu_pct: 0.4,
-                    ..Default::default()
-                },
-                ProcTick {
-                    name: "busy".into(),
-                    cpu_pct: 42.0,
-                    ..Default::default()
-                },
-            ],
+    fn a_wide_terminal_gives_the_surplus_to_the_history() {
+        let l = Layout::new(Rect::new(0, 0, 160, 40));
+        assert_eq!(l.x_spark + l.w_spark - 1, l.content_x_end());
+        assert!(l.w_spark > FIELDS[F_SPARK].w);
+        assert!(l.proc_rows > PROC_ROWS);
+    }
+
+    #[test]
+    fn footer_keys_fit_the_reference_size() {
+        assert!(footer_keys_width() <= CONTENT_W);
+    }
+
+    #[test]
+    fn programs_sort_by_cpu_descending() {
+        let t = |pid, name: &str, cpu_pct| crate::collect::ProcTick {
+            pid,
+            name: name.into(),
+            cpu_pct,
             ..Default::default()
         };
-        let history = History::new(120);
-        let rows = collect_procs(&snap, &history);
-        assert_eq!(rows[0].name, "busy");
+        let snap = Snapshot {
+            procs: vec![t(1, "quiet", 0.4), t(2, "busy", 20.0), t(3, "busy", 22.0)].into(),
+            ..Default::default()
+        };
+        let rows = collect_procs(&snap);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].name.as_str(), rows[0].cpu_pct), ("busy", 42.0));
     }
 }

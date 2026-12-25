@@ -554,7 +554,7 @@ fn a_ui_panic_restores_the_terminal_before_its_report() {
 }
 
 /// A collector thread that ends leaves the UI with its last sample and no
-/// newer one coming. The header kept saying `LIVE` over it, and the panic
+/// newer one coming. The header kept saying `live` over it, and the panic
 /// report was written across the frame.
 #[cfg(debug_assertions)]
 #[test]
@@ -568,7 +568,7 @@ fn a_collector_panic_turns_the_live_badge_to_stalled() {
     );
     let mut pty = Pty::spawn(cmd);
     pty.wait_for_first_frame();
-    pty.wait_for_text("LIVE");
+    pty.wait_for_text("live");
     assert!(!pty.output.contains("STALLED"), "{:?}", pty.tail());
     fs::write(&trigger, b"").unwrap();
     pty.wait_for_text("STALLED");
@@ -590,7 +590,7 @@ fn a_collector_panic_turns_the_live_badge_to_stalled() {
     assert!(tail.find(said) > tail.find(LEAVE), "{tail:?}");
 }
 
-/// Lite and Dense have no `LIVE` badge to change, so they gain a marker.
+/// Lite and Dense have no `live` badge to change, so they gain a marker.
 #[cfg(debug_assertions)]
 #[test]
 fn lite_and_dense_mark_a_stopped_collector() {

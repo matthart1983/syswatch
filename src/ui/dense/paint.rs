@@ -321,15 +321,13 @@ pub fn area_graph(
     };
 
     for cx in 0..w {
-        let (Some(lv), Some(rv)) = (sample(cx * 2), sample(cx * 2 + 1)) else {
-            continue;
-        };
+        let (left, right) = (sample(cx * 2), sample(cx * 2 + 1));
         // A zero sample still draws its baseline dot. Skipping it leaves holes
         // in the area wherever the machine went quiet, which reads as "no
         // data" rather than "nothing happening" — and it is what stops this
         // looking like btop, whose plot is continuous across the whole window.
-        let lh = sub_height(lv, max, sub_h).max(1);
-        let rh = sub_height(rv, max, sub_h).max(1);
+        let height = |v: Option<u64>| v.map_or(0, |v| sub_height(v, max, sub_h).max(1));
+        let (lh, rh) = (height(left), height(right));
         for cy in 0..h {
             let mut bits: u8 = 0;
             for (s, (l_dot, r_dot)) in BRAILLE_BIT[0].iter().zip(BRAILLE_BIT[1]).enumerate() {
@@ -364,16 +362,6 @@ pub fn area_graph(
             }
         }
     }
-}
-
-/// Single-row sparkline: [`area_graph`] at height 1.
-///
-/// A one-row cell has only eight dot levels, so callers feeding it a
-/// percentage should pass values already spread by [`perceptual`] — a linear
-/// map collapses everything under ~12% onto the same dot, and a 1% row then
-/// looks identical to an 18% one.
-pub fn spark(buf: &mut Buffer, x: u16, y: u16, w: u16, samples: &[u64], max: u64, ramp: &Ramp) {
-    area_graph(buf, Rect::new(x, y, w, 1), samples, max, ramp, false);
 }
 
 /// Spread a 0..=1 fraction across eight dot levels so the low end stays

@@ -7,6 +7,7 @@ use ratatui::{
 };
 
 use crate::app::{App, Snapshot};
+use crate::ui::mouse::Hit;
 use crate::ui::{
     graph, palette as p,
     widgets::{human_bytes, human_rate, panel},
@@ -15,7 +16,10 @@ use crate::ui::{
 pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     let v = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length((area.height / 2).max(8)),
+            Constraint::Min(0),
+        ])
         .split(area);
 
     draw_aggregate(f, v[0], app, snap);
@@ -23,7 +27,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
 }
 
 fn draw_aggregate(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    let block = panel("Aggregate throughput (rx + tx)");
+    let block = panel("traffic, all interfaces");
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -42,14 +46,26 @@ fn draw_aggregate(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
         .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
         .split(inner);
 
+    let plot = Rect {
+        height: cols[0].height.saturating_sub(1),
+        ..cols[0]
+    };
+    app.hits.add(plot, Hit::Graph(series.len()));
     graph::render(
         f,
-        cols[0],
+        plot,
         &normalized,
         app.graph_style,
         p::brand(),
         app.graph_opts(),
     );
+    let win = app.window(series.len(), plot.width);
+    let axis = Rect {
+        y: plot.bottom(),
+        height: 1,
+        ..plot
+    };
+    crate::ui::kit::clock_axis(f, app, axis, &win, series.len());
 
     let total: f64 = snap.net.iter().map(|i| i.rx_rate + i.tx_rate).sum();
     let rx: f64 = snap.net.iter().map(|i| i.rx_rate).sum();
@@ -92,7 +108,7 @@ fn draw_aggregate(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
 }
 
 fn draw_iface_table(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    let block = panel("Interfaces (via netwatch-sdk)");
+    let block = panel("interfaces");
     let inner = block.inner(area);
     f.render_widget(block, area);
 

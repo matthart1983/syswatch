@@ -49,6 +49,15 @@ pub struct MemTick {
     /// signal; `#[serde(default)]` keeps older snapshots deserializing.
     #[serde(default)]
     pub pressure_level: Option<MemPressureLevel>,
+    /// Shared memory and tmpfs files (`Shmem`). Counted in `used_bytes` but
+    /// not in any process, so a file written to `/tmp` shows up only here.
+    /// Linux only.
+    ///
+    /// Skipped by serde, like every field marked so in this file: recordings
+    /// are postcard-encoded, where a new field shifts all that follow it. The
+    /// recorder stores these separately (`recording::TickExtra`).
+    #[serde(skip)]
+    pub shmem_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -74,6 +83,10 @@ pub struct DiskIoTick {
     pub write_bytes_total: u64,
     pub read_rate: f64,
     pub write_rate: f64,
+    /// Share of the last tick the busiest physical disk had a request in
+    /// flight, 0..100. Linux only.
+    #[serde(skip)]
+    pub busy_pct: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -209,9 +222,16 @@ pub struct GpuTick {
     /// answers "anything actively touching the GPU?" which is the
     /// most you can get on macOS without those.
     pub last_submitter_pid: Option<u32>,
+    /// System memory a GPU built into the CPU has borrowed, and the most it
+    /// may. Its own `vram_total_bytes` is then a small carve-out the driver
+    /// fills first, so that being full says nothing. None on a discrete GPU.
+    #[serde(skip)]
+    pub shared_used_bytes: Option<u64>,
+    #[serde(skip)]
+    pub shared_total_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProcTick {
     pub pid: u32,
     pub ppid: u32,
@@ -267,6 +287,15 @@ pub struct ProcTick {
     /// rendered with `~` — since true per-process energy isn't
     /// readable without sudo on any platform. None on non-macOS.
     pub power_w: Option<f32>,
+    /// CPU used by children that started and ended between two process
+    /// scans, in percent of one core over the scan interval. They never had
+    /// a row, so this is the only trace of them. Linux only, but for the 0 that
+    /// every process has after the first scan, when nothing is known yet.
+    #[serde(skip)]
+    pub ended_children_cpu_pct: Option<f32>,
+    /// The systemd service this process belongs to, from its cgroup.
+    #[serde(skip)]
+    pub service: Option<String>,
 }
 
 /// Pressure Stall Information (Linux ≥4.20) — the kernel's direct
@@ -293,7 +322,7 @@ pub struct Snapshot {
     pub disks: Vec<DiskUsageTick>,
     pub disk_io: DiskIoTick,
     pub net: Vec<InterfaceTick>,
-    pub procs: Vec<ProcTick>,
+    pub procs: super::ProcList,
     pub gpus: Vec<GpuTick>,
     pub power: PowerTick,
     pub services: Vec<ServiceTick>,
@@ -306,6 +335,22 @@ pub struct Snapshot {
     pub pressure: Option<PressureTick>,
 }
 
+impl Snapshot {
+    /// The hottest sensor, skipping readings no working sensor gives.
+    pub fn hottest_sensor(&self) -> Option<&ThermalZone> {
+        self.power
+            .thermal_zones
+            .iter()
+            .filter(|z| z.temp_c > 0.0 && z.temp_c < 130.0)
+            .max_by(|a, b| a.temp_c.total_cmp(&b.temp_c))
+    }
+
+    /// CPU in use, in cores.
+    pub fn busy_cores(&self) -> f32 {
+        self.cpu.usage_pct / 100.0 * self.cpu.per_core.len() as f32
+    }
+}
+
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
@@ -316,7 +361,7 @@ impl Default for Snapshot {
             disks: Vec::new(),
             disk_io: DiskIoTick::default(),
             net: Vec::new(),
-            procs: Vec::new(),
+            procs: Default::default(),
             gpus: Vec::new(),
             power: PowerTick::default(),
             services: Vec::new(),

@@ -8,6 +8,7 @@ mod config;
 mod display_path;
 mod insights;
 mod owner_only;
+mod programs;
 mod recording;
 mod report;
 mod snapshot;
@@ -188,6 +189,7 @@ fn main() -> Result<()> {
     reset_sigpipe();
     let cli = Cli::parse();
     let mut cfg = SyswatchConfig::load();
+    let on_disk = cfg.clone();
 
     // CLI --tick overrides config for this run only — it's mutated on the
     // in-memory copy so the running app reads it consistently. Saved
@@ -259,7 +261,13 @@ fn main() -> Result<()> {
     ui::theme::set_by_name(&cfg.theme);
 
     // CLI --tab wins; otherwise fall back to the persisted default.
-    let start_tab = cli.tab.or_else(|| Some(cfg.default_tab.clone()));
+    // A replay
+    // opens on Timeline instead, which is what a recording is looked at for.
+    let start_tab = match (cli.tab, &cli.replay) {
+        (Some(tab), _) => Some(tab),
+        (None, Some(_)) => None,
+        (None, None) => Some(cfg.default_tab.clone()),
+    };
 
     // Replay mode: a cheap pre-count sizes History's rings, then the
     // run loop streams the recording in tick by tick via
@@ -282,6 +290,7 @@ fn main() -> Result<()> {
     app::run(app::Options {
         start_tab,
         config: cfg,
+        saved_config: on_disk,
         replay,
         lite: cli.lite,
         dense: cli.dense,

@@ -54,6 +54,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, History};
 use crate::collect::{ProcTick, Snapshot};
+use crate::ui::graph::{mark_moment, Cursor, Window};
 use crate::ui::theme::{self, Theme};
 use crate::ui::widgets::human_bytes;
 use paint::{Bind, PanelOpts, Ramp, Ramps};
@@ -157,7 +158,20 @@ fn ease_ceiling(slot: &Cell<u64>, target: u64) -> u64 {
 ///
 /// PID breaks ties so the order is total, and equal-load processes cannot
 /// swap on a whim.
-pub fn sorted_procs<'a>(snap: &'a Snapshot, h: &History, st: &DenseState) -> Vec<&'a ProcTick> {
+///
+/// All of that is about now. While looking back (`back` is not 0) the order is
+/// simply by load at that moment, and the live order is left as it was.
+pub fn sorted_procs<'a>(
+    snap: &'a Snapshot,
+    h: &History,
+    st: &DenseState,
+    back: usize,
+) -> Vec<&'a ProcTick> {
+    if back > 0 {
+        let mut v: Vec<&ProcTick> = snap.procs.iter().collect();
+        v.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct).then(a.pid.cmp(&b.pid)));
+        return v;
+    }
     let prev: std::collections::HashMap<u32, usize> = st
         .order
         .borrow()
@@ -353,25 +367,11 @@ impl Layout {
 
 // ── series ──────────────────────────────────────────────────────────────────
 
-/// Samples per character column in every time-series graph.
-///
-/// A braille cell addresses two horizontal sub-positions and [`paint::area_graph`]
-/// supports that. But the collector produces **one sample per redraw**, so the
-/// second sub-position buys no extra detail — it only doubles the time span,
-/// and it costs twice as long to fill the graph plus a half-column shift per
-/// tick that re-renders the whole trace (measured: ~50% more glyph churn per
-/// frame than a whole-column scroll). One sample per column fills a 120-column
-/// graph in two minutes instead of four and scrolls exactly one column a tick.
-///
-/// Raise to 2 if the sampler is ever driven faster than the redraw; the
-/// primitive and its tests already handle it.
-const SAMPLES_PER_COL: usize = 1;
-
 /// The visible window of a ring, plus every statistic printed beside it.
 ///
 /// Built once per graph and used for *both* the pixels and the labels, which
-/// is what makes it impossible for the two to disagree. `vals` is exactly
-/// `2 × width` long — the graph's own resolution — so `peak` is the peak you
+/// is what makes it impossible for the two to disagree. `vals` holds one
+/// sample per column of dots, so `peak` is the peak you
 /// can actually see, not one hiding in scrolled-off history.
 pub struct Series {
     pub vals: Vec<u64>,
@@ -380,32 +380,42 @@ pub struct Series {
     pub cur: u64,
     /// Auto-scaled ceiling, or the caller's fixed one for a semantic axis.
     pub max: u64,
+    /// The displayed moment, when it is not the newest.
+    cursor: Option<Cursor>,
 }
 
 impl Series {
-    /// Rates, auto-scaled. `width` is the graph's column count.
-    fn rates(ring: impl Iterator<Item = f64>, width: u16) -> Self {
-        Self::build(ring.map(|v| v.max(0.0) as u64).collect(), width, None)
+    /// Rates, auto-scaled. `width` is the graph's column count, `back` how far
+    /// the displayed moment is behind the newest sample.
+    fn rates(ring: impl Iterator<Item = f64>, width: u16, back: usize) -> Self {
+        let all: Vec<u64> = ring.map(|v| v.max(0.0) as u64).collect();
+        Self::build(&all, width, back, None)
     }
 
     /// A series on a fixed, semantically meaningful ceiling — a percentage, a
     /// total-memory axis. These must never auto-scale: the empty space above
     /// the trace *is* the reading.
-    fn fixed(vals: Vec<u64>, width: u16, max: u64) -> Self {
-        Self::build(vals, width, Some(max))
+    fn fixed(vals: Vec<u64>, width: u16, back: usize, max: u64) -> Self {
+        Self::build(&vals, width, back, Some(max))
     }
 
-    fn build(all: Vec<u64>, width: u16, fixed: Option<u64>) -> Self {
-        let want = (width as usize) * SAMPLES_PER_COL;
-        let start = all.len().saturating_sub(want);
-        let vals: Vec<u64> = all[start..].to_vec();
+    fn build(all: &[u64], width: u16, back: usize, fixed: Option<u64>) -> Self {
+        let win = Window::new(all.len(), width as usize, back, 2);
+        let cur = all
+            .len()
+            .checked_sub(1)
+            .map_or(0, |last| all[last - back.min(last)]);
+        Self::shown(win.slice(all).to_vec(), &win, cur, fixed)
+    }
+
+    /// From samples already cut to `win`.
+    fn shown(vals: Vec<u64>, win: &Window, cur: u64, fixed: Option<u64>) -> Self {
         let peak = vals.iter().copied().max().unwrap_or(0);
         let avg = if vals.is_empty() {
             0
         } else {
             (vals.iter().map(|&v| v as u128).sum::<u128>() / vals.len() as u128) as u64
         };
-        let cur = vals.last().copied().unwrap_or(0);
         let max = fixed.unwrap_or_else(|| nice_ceil(peak));
         Self {
             vals,
@@ -413,16 +423,15 @@ impl Series {
             avg,
             cur,
             max,
+            cursor: win.cursor,
         }
     }
 
-    /// The samples as [`paint::area_graph`] wants them — two entries per
-    /// character column. At one sample per column each sample simply fills its
-    /// whole cell.
-    fn plot(&self) -> Vec<u64> {
-        match SAMPLES_PER_COL {
-            2 => self.vals.clone(),
-            _ => self.vals.iter().flat_map(|&v| [v, v]).collect(),
+    /// Plot into `area` and mark the displayed moment.
+    fn draw(&self, buf: &mut Buffer, area: Rect, max: u64, ramp: &Ramp, flip: bool) {
+        paint::area_graph(buf, area, &self.vals, max, ramp, flip);
+        if let Some(cursor) = self.cursor {
+            mark_moment(buf, area, cursor);
         }
     }
 }
@@ -514,15 +523,31 @@ fn cpu_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
     if area.height < 5 {
         return;
     }
-    let up = fmt_uptime(snap.host.uptime_secs);
-    let stalled = match app.live_state() {
-        crate::app::LiveState::Stalled => "STALLED  ",
-        _ => "",
-    };
-    let right = format!("{stalled}syswatch  {}  up {}", snap.host.hostname, up);
+    let mut right = String::new();
+    if app.recorder.is_some() {
+        right += "REC  ";
+    }
+    if app.live_state() == crate::app::LiveState::Stalled {
+        right += "STALLED  ";
+    } else if app.paused {
+        right += "PAUSED  ";
+    }
+    match crate::ui::headline::moment(app, snap) {
+        Some(m) => right += &format!("{m}  End newest"),
+        None => {
+            right += &format!(
+                "syswatch  {}  up {}",
+                snap.host.hostname,
+                fmt_uptime(snap.host.uptime_secs)
+            )
+        }
+    }
     let cores = snap.cpu.per_core.len();
-    let sub = if cores > 0 {
-        format!("{} · {} cores", trim_cpu_model(&snap.host.cpu_model), cores)
+    let model = trim_cpu_model(&snap.host.cpu_model);
+    let sub = if cores > 0 && (model.width() + right.width() + 32) as u16 > area.width {
+        format!("{cores} cores")
+    } else if cores > 0 {
+        format!("{model} · {cores} cores")
     } else {
         trim_cpu_model(&snap.host.cpu_model).to_string()
     };
@@ -566,6 +591,7 @@ fn cpu_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
             .map(|&v| (v.clamp(0.0, 100.0) * 10.0).round() as u64)
             .collect(),
         gw,
+        app.scrub_offset,
         1000,
     );
 
@@ -645,10 +671,9 @@ fn cpu_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
         tick(buf, inner.x, gy + graph_h / 2, "50%", t);
     }
     tick(buf, inner.x, gy + graph_h - 1, "0", t);
-    paint::area_graph(
+    s.draw(
         buf,
         Rect::new(gx, gy, gw, graph_h),
-        &s.plot(),
         s.max,
         &r.primary,
         false,
@@ -660,158 +685,73 @@ fn cpu_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
     time_axis(buf, inner, ay, gx, gw, t, app);
 
     // vitals
-    vitals_row(buf, inner, ay + 1, t, r, snap);
+    vitals_row(buf, inner, ay + 1, t, app, snap);
 }
 
-/// `oldest ┤────┤ mid ├────┤ now ├`, with the midpoint tick on the true middle
-/// column of the graph rather than wherever the label happens to centre.
+/// Clock times at both ends of the graphs above, and under the displayed
+/// moment.
 fn time_axis(buf: &mut Buffer, inner: Rect, y: u16, gx: u16, gw: u16, t: &Theme, app: &App) {
-    let border = Style::default().fg(t.border);
     for x in gx..gx + gw {
-        paint::set(buf, x, y, '─', border);
+        paint::set(buf, x, y, '─', Style::default().fg(t.border));
     }
-    let span = window_secs(&app.history, gw);
-    tick_styled(
-        buf,
-        inner.x,
-        y,
-        &fmt_secs(span),
-        t,
-        Style::default().fg(t.text_muted),
-    );
-    if gw > 24 {
-        let mid = gx + (gw - 1) / 2;
-        let lab = format!("┤ {} ├", fmt_secs(span / 2));
-        let w = lab.width() as u16;
-        paint::put(
-            buf,
-            mid.saturating_sub(w / 2),
-            y,
-            &lab,
-            Style::default().fg(t.text_muted),
-        );
+    tick(buf, inner.x, y, "", t);
+    let len = app.history.cpu.len();
+    let win = Window::new(len, gw as usize, app.scrub_offset, 2);
+    for (x, text, moment) in crate::ui::kit::clock_labels(app, gw, &win, len) {
+        let style = if moment {
+            Style::default()
+                .fg(t.text_primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text_muted)
+        };
+        paint::put(buf, gx + x, y, &text, style);
     }
-    paint::put_right(
-        buf,
-        inner.right() - 2,
-        y,
-        "┤ now ├",
-        Style::default().fg(t.text_muted),
-    );
 }
 
-fn vitals_row(buf: &mut Buffer, inner: Rect, y: u16, t: &Theme, r: &Ramps, snap: &Snapshot) {
-    let mut x = paint::put(
-        buf,
-        inner.x + 1,
-        y,
-        "vitals",
-        Style::default().fg(t.text_muted),
-    );
-    x += 2;
-
-    // Temperature: bounded scalar, so a meter — never a graph.
-    let temp = snap
-        .power
-        .thermal_zones
-        .iter()
-        .map(|z| z.temp_c)
-        .fold(f32::NAN, f32::max);
-    if temp.is_finite() {
-        let hot = temp >= 85.0;
-        x = paint::put(
-            buf,
-            x,
-            y,
-            &format!("{temp:.0}°C"),
-            Style::default()
-                .fg(if hot { t.status_error } else { t.text_primary })
-                .add_modifier(Modifier::BOLD),
-        );
-        x = paint::put(buf, x + 2, y, "thermal", Style::default().fg(t.text_muted));
-        let mw = 14u16.min(inner.right().saturating_sub(x + 3));
-        // 30..100°C is the band worth showing: below 30 nothing is happening,
-        // above 100 the machine has already thermally throttled.
-        paint::meter(
-            buf,
-            x + 1,
-            y,
-            mw,
-            (temp - 30.0) / 70.0,
-            &r.load,
-            t.text_muted,
-        );
-        x += 1 + mw + 2;
-    } else {
-        x = paint::put(buf, x, y, "temp --", Style::default().fg(t.text_muted));
-        x += 2;
+/// What is going on, then the readings that have no graph of their own.
+fn vitals_row(buf: &mut Buffer, inner: Rect, y: u16, t: &Theme, app: &App, snap: &Snapshot) {
+    let plain = Style::default().fg(t.text_primary);
+    let bad = Style::default().fg(t.status_error);
+    let mut readings: Vec<(String, Style)> = Vec::new();
+    if let Some(z) = snap.hottest_sensor() {
+        let style = if z.temp_c >= 85.0 { bad } else { plain };
+        readings.push((format!("{:.0}°C", z.temp_c), style));
     }
-
-    // Labels dim, values bright. The vitals row is a list of small readings,
-    // and drawing the whole line in one muted token gives the eye nothing to
-    // land on — the numbers are the point, the words are scaffolding.
     if let Some(f) = snap.power.fans.iter().map(|f| f.rpm).max() {
-        x = paint::put(buf, x, y, "fan", Style::default().fg(t.text_muted));
-        x = paint::put(
-            buf,
-            x + 1,
-            y,
-            &format!("{f}rpm"),
-            Style::default().fg(t.text_primary),
-        );
-        x += 2;
+        readings.push((format!("fan {f}rpm"), plain));
     }
     if let Some(w) = snap.power.system_power_w {
-        x = paint::put(
-            buf,
-            x,
-            y,
-            &format!("{w:.1}W"),
-            Style::default().fg(t.text_primary),
-        );
-        x += 2;
+        readings.push((format!("{w:.1}W"), plain));
     }
-    // PSI is the one signal btop doesn't surface at all. Linux-only; on other
-    // platforms the field renders `--` rather than vanishing.
-    let psi = snap
-        .pressure
-        .as_ref()
-        .map(|p| format!("{:.1}%", p.cpu_some))
-        .unwrap_or_else(|| "--".into());
-    x = paint::put(buf, x, y, "psi cpu", Style::default().fg(t.text_muted));
-    paint::put(
-        buf,
-        x + 1,
-        y,
-        &psi,
-        Style::default().fg(match snap.pressure.as_ref() {
-            Some(p) if p.cpu_some >= 10.0 => t.status_error,
-            Some(_) => t.text_primary,
-            None => t.text_muted,
-        }),
-    );
-
     // `thermal_throttle_pct` is a CPU SPEED LIMIT, not an amount of throttling:
-    // macOS `pmset -g therm` reports 100 for a machine running flat out. Read
-    // it the same way Lite does — inverting this reports every idle Mac as
-    // thermally throttled.
-    let (verdict, vstyle) = match snap.power.thermal_throttle_pct {
-        Some(p) if p < 100 => (
-            format!("throttle ACTIVE · clocks capped {p}%"),
-            t.status_error,
-        ),
-        Some(_) => ("throttle none".to_string(), t.text_muted),
-        None => (String::new(), t.text_muted),
-    };
-    if !verdict.is_empty() {
-        paint::put_right(
-            buf,
-            inner.right() - 2,
-            y,
-            &verdict,
-            Style::default().fg(vstyle),
-        );
+    // macOS `pmset -g therm` reports 100 for a machine running flat out.
+    // Inverting this reports every idle Mac as thermally throttled.
+    if let Some(p) = snap.power.thermal_throttle_pct.filter(|p| *p < 100) {
+        readings.push((format!("throttled to {p}%"), bad));
     }
+    let w: u16 = readings.iter().map(|(s, _)| s.width() as u16 + 3).sum();
+    let mut x = inner.right().saturating_sub(1 + w).max(inner.x);
+    let room = x.saturating_sub(inner.x + 1) as usize;
+    for (s, style) in &readings {
+        paint::put(buf, x + 3, y, s, *style);
+        x += s.width() as u16 + 3;
+    }
+
+    let mut lx = inner.x + 1;
+    let limit = lx as usize + room;
+    if let Some(msg) = app.flash_text() {
+        let style = plain.add_modifier(Modifier::BOLD);
+        paint::put(buf, lx, y, &truncate(msg, room), style);
+        return;
+    }
+    let h = crate::ui::headline::headline(app, snap);
+    let style = Style::default().fg(h.color);
+    lx = paint::put(buf, lx, y, "\u{258c}", style);
+    let title = truncate(&h.title, limit.saturating_sub(lx as usize));
+    lx = paint::put(buf, lx, y, &title, style.add_modifier(Modifier::BOLD)) + 2;
+    let detail = truncate(&h.detail, limit.saturating_sub(lx as usize));
+    paint::put(buf, lx, y, &detail, Style::default().fg(t.text_muted));
 }
 
 // ── box 2: mem ──────────────────────────────────────────────────────────────
@@ -930,6 +870,7 @@ fn mem_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
             .map(|&f| (f.clamp(0.0, 1.0) as f64 * total as f64) as u64)
             .collect(),
         gw,
+        app.scrub_offset,
         total.max(1),
     );
 
@@ -954,10 +895,9 @@ fn mem_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
 
     tick(buf, inner.x, gy, &bytes_axis(total), t);
     tick(buf, inner.x, gy + graph_h - 1, "0", t);
-    paint::area_graph(
+    s.draw(
         buf,
         Rect::new(gx, gy, gw, graph_h),
-        &s.plot(),
         s.max,
         &r.secondary,
         false,
@@ -1035,8 +975,8 @@ fn net_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
     // Both halves of a mirrored pair share one ceiling. Scaling them
     // independently would make a 2 MB/s upload look the same size as a
     // 200 MB/s download, which is the one comparison the mirror exists to make.
-    let down = Series::rates(app.history.net_rx.iter().copied(), gw);
-    let up = Series::rates(app.history.net_tx.iter().copied(), gw);
+    let down = Series::rates(app.history.net_rx.iter().copied(), gw, app.scrub_offset);
+    let up = Series::rates(app.history.net_tx.iter().copied(), gw, app.scrub_offset);
     let max = ease_ceiling(&app.dense.net_ceiling, nice_ceil(down.peak.max(up.peak)));
 
     // The interior carries five things: the down readout, the down graph, the
@@ -1051,25 +991,7 @@ fn net_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: 
         buf, inner, inner.y, gx, gw, down_h, t, &r.primary, &down, max, "↓", "down", false,
     );
     let ay = inner.y + 1 + down_h;
-    let border = Style::default().fg(t.border);
-    for x in gx..gx + gw {
-        paint::set(buf, x, ay, '─', border);
-    }
-    tick_styled(
-        buf,
-        inner.x,
-        ay,
-        &fmt_secs(window_secs(&app.history, gw)),
-        t,
-        Style::default().fg(t.text_muted),
-    );
-    paint::put_right(
-        buf,
-        inner.right() - 2,
-        ay,
-        "┤ now ├",
-        Style::default().fg(t.text_muted),
-    );
+    time_axis(buf, inner, ay, gx, gw, t, app);
     mirror_half(
         buf,
         inner,
@@ -1110,7 +1032,7 @@ fn mirror_half(
         return;
     }
     let gy = if flip { label_y - h } else { label_y + 1 };
-    paint::area_graph(buf, Rect::new(gx, gy, gw, h), &s.plot(), max, ramp, flip);
+    s.draw(buf, Rect::new(gx, gy, gw, h), max, ramp, flip);
     // Scale labels ordered by growth direction: the ceiling always sits at the
     // far edge from the shared axis.
     let (ceil_y, zero_y) = if flip {
@@ -1189,7 +1111,13 @@ fn cores_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap
         let x = inner.x + c * col_w;
         paint::put(buf, x + 1, inner.y, "CORE", Style::default().fg(t.border));
         paint::put_right(buf, x + 10, inner.y, "UTIL", Style::default().fg(t.border));
-        paint::put(buf, x + 13, inner.y, "60s", Style::default().fg(t.border));
+        paint::put(
+            buf,
+            x + 13,
+            inner.y,
+            "HISTORY",
+            Style::default().fg(t.border),
+        );
     }
 
     for (i, &pct) in snap.cpu.per_core.iter().take(capacity).enumerate() {
@@ -1227,8 +1155,8 @@ fn cores_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap
                         .iter()
                         .map(|&v| paint::perceptual(v / 100.0, 64))
                         .collect();
-                    let s = Series::fixed(vals, sw, 64);
-                    paint::spark(buf, x + 13, y, sw, &s.plot(), s.max, &r.primary);
+                    let s = Series::fixed(vals, sw, app.scrub_offset, 64);
+                    s.draw(buf, Rect::new(x + 13, y, sw, 1), s.max, &r.primary, false);
                 }
                 _ => paint::baseline(buf, x + 13, y, sw, r.dim.mid()),
             }
@@ -1275,8 +1203,16 @@ fn disk_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap:
         .saturating_sub(2 + peak_w)
         .saturating_sub(spark_x)
         .max(4);
-    let read = Series::rates(app.history.io_read.iter().copied(), spark_w);
-    let write = Series::rates(app.history.io_write.iter().copied(), spark_w);
+    let read = Series::rates(
+        app.history.io_read.iter().copied(),
+        spark_w,
+        app.scrub_offset,
+    );
+    let write = Series::rates(
+        app.history.io_write.iter().copied(),
+        spark_w,
+        app.scrub_offset,
+    );
     let max = ease_ceiling(&app.dense.io_ceiling, nice_ceil(read.peak.max(write.peak)));
 
     for (i, (g, name, s, ramp)) in [
@@ -1298,7 +1234,7 @@ fn disk_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap:
                 .fg(t.text_primary)
                 .add_modifier(Modifier::BOLD),
         );
-        paint::spark(buf, spark_x, y, spark_w, &s.plot(), max, ramp);
+        s.draw(buf, Rect::new(spark_x, y, spark_w, 1), max, ramp, false);
         paint::put_right(
             buf,
             inner.right() - 2,
@@ -1388,13 +1324,13 @@ fn io_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: &
         }
         let (a, b) = if i == 0 {
             (
-                Series::rates(app.history.io_read.iter().copied(), sw),
-                Series::rates(app.history.io_write.iter().copied(), sw),
+                Series::rates(app.history.io_read.iter().copied(), sw, app.scrub_offset),
+                Series::rates(app.history.io_write.iter().copied(), sw, app.scrub_offset),
             )
         } else {
             (
-                Series::rates(app.history.net_rx.iter().copied(), sw),
-                Series::rates(app.history.net_tx.iter().copied(), sw),
+                Series::rates(app.history.net_rx.iter().copied(), sw, app.scrub_offset),
+                Series::rates(app.history.net_tx.iter().copied(), sw, app.scrub_offset),
             )
         };
         let slot = if i == 0 {
@@ -1421,7 +1357,7 @@ fn io_box(buf: &mut Buffer, area: Rect, t: &Theme, r: &Ramps, app: &App, snap: &
                 &rate_short(s.cur),
                 Style::default().fg(ramp.mid()),
             );
-            paint::spark(buf, x + 11, y, sw, &s.plot(), max, ramp);
+            s.draw(buf, Rect::new(x + 11, y, sw, 1), max, ramp, false);
             x += 12 + sw;
         }
     }
@@ -1526,7 +1462,7 @@ fn procs_box(
 ) {
     // The border claims a sort, so sort here rather than trusting the
     // collector's order.
-    let procs = sorted_procs(snap, &app.history, &app.dense);
+    let procs = sorted_procs(snap, &app.history, &app.dense, app.scrub_offset);
     let visible = l.visible_procs().max(1);
     let sel = selected_index(&app.dense, &procs);
     // Scroll the window so the selection stays inside it.
@@ -1535,9 +1471,14 @@ fn procs_box(
 
     let sub = format!("{}", procs.len());
     let range = format!("{}-{} of {}", first + 1, first + shown.len(), procs.len());
-    let binds: &[Bind] = &[
-        ("q", "uit"),
-        ("↑↓", " select"),
+    let step: &[Bind] = if area.width >= 100 {
+        &[("←→", " step"), ("[ ]", " incident")]
+    } else {
+        &[]
+    };
+    let mut binds: Vec<Bind> = vec![("q", " quit"), ("↑↓", " select")];
+    binds.extend(step);
+    binds.extend([
         ("V", " view"),
         (",", " menu"),
         if l.zoom.is_some() {
@@ -1546,7 +1487,7 @@ fn procs_box(
             ("1-6", " zoom")
         },
         ("?", " keys"),
-    ];
+    ]);
     let inner = paint::panel(
         buf,
         area,
@@ -1558,7 +1499,7 @@ fn procs_box(
             title: Some("procs"),
             sub: Some(&sub),
             right: Some("sort ↓ cpu"),
-            foot_left: binds,
+            foot_left: &binds,
             foot_right: Some(&range),
             ..Default::default()
         },
@@ -1567,13 +1508,36 @@ fn procs_box(
         return;
     }
     let cols = ProcCols::new(inner);
+    let len = app.history.session.len();
+    let win = Window::new(len, cols.spark_w as usize, app.scrub_offset, 2);
+    let rows: crate::collect::QuickSet<u32> = shown
+        .iter()
+        .map(|p| p.pid)
+        .chain(procs.get(sel).map(|p| p.pid))
+        .collect();
+    let series = app
+        .history
+        .proc_series(&win, |p| rows.get(&p.pid).copied(), |p| p.cpu_pct);
+    let strip = |buf: &mut Buffer, y: u16, pid: u32| {
+        let area = Rect::new(cols.spark_x, y, cols.spark_w, 1);
+        match series.get(&pid) {
+            Some(v) => {
+                let vals = v.iter().map(|v| paint::perceptual(v / 100.0, 64)).collect();
+                Series::shown(vals, &win, 0, Some(64)).draw(buf, area, 64, &r.primary, false);
+            }
+            None => paint::baseline(buf, area.x, y, area.width, r.dim.mid()),
+        }
+    };
 
     // Detail-in-place: the selected row's detail is hoisted into the top of
     // this same box. No new screen, no back button.
     let mut y = inner.y;
     if inner.height >= 4 {
         if let Some(p) = procs.get(sel) {
-            detail_rows(buf, inner, y, t, r, app, p, &cols);
+            detail_rows(buf, inner, y, t, r, p, &cols);
+            if cols.spark_w >= 4 {
+                strip(buf, y + 1, p.pid);
+            }
             y += 2;
         }
     }
@@ -1605,7 +1569,7 @@ fn procs_box(
         paint::put_right(buf, x + 11, y, "IO R/W", hs);
     }
     if cols.spark_w >= 6 {
-        paint::put(buf, cols.spark_x, y, "60s", hs);
+        paint::put(buf, cols.spark_x, y, "HISTORY", hs);
     }
     y += 1;
 
@@ -1727,22 +1691,7 @@ fn procs_box(
             );
         }
         if cols.spark_w >= 6 {
-            match app.history.proc_cpu_history.get(&p.pid) {
-                Some(ring) if ring.len() > 1 => {
-                    let vals: Vec<u64> = ring.iter().map(|&v| paint::perceptual(v, 64)).collect();
-                    let s = Series::fixed(vals, cols.spark_w, 64);
-                    paint::spark(
-                        buf,
-                        cols.spark_x,
-                        row_y,
-                        cols.spark_w,
-                        &s.plot(),
-                        s.max,
-                        &r.primary,
-                    );
-                }
-                _ => paint::baseline(buf, cols.spark_x, row_y, cols.spark_w, r.dim.mid()),
-            }
+            strip(buf, row_y, p.pid);
         }
     }
 }
@@ -1757,7 +1706,6 @@ fn detail_rows(
     y: u16,
     t: &Theme,
     r: &Ramps,
-    app: &App,
     p: &ProcTick,
     cols: &ProcCols,
 ) {
@@ -1801,7 +1749,7 @@ fn detail_rows(
     row_with_note(buf, inner, y, inner.x + 3, &segs, &note, t);
 
     // The selection's own cpu strip sits in the SAME column as the table's
-    // `60s` field directly below it, so the detail block reads as the selected
+    // `HISTORY` field directly below it, so the detail block reads as the selected
     // row pulled up rather than as a second, differently-shaped thing. The
     // command line takes the width left over to its left.
     let y2 = y + 1;
@@ -1815,24 +1763,6 @@ fn detail_rows(
         "cpu",
         Style::default().fg(t.text_muted),
     );
-    if cols.spark_w >= 4 {
-        match app.history.proc_cpu_history.get(&p.pid) {
-            Some(ring) if ring.len() > 1 => {
-                let vals: Vec<u64> = ring.iter().map(|&v| paint::perceptual(v, 64)).collect();
-                let s = Series::fixed(vals, cols.spark_w, 64);
-                paint::spark(
-                    buf,
-                    cols.spark_x,
-                    y2,
-                    cols.spark_w,
-                    &s.plot(),
-                    s.max,
-                    &r.primary,
-                );
-            }
-            _ => paint::baseline(buf, cols.spark_x, y2, cols.spark_w, r.dim.mid()),
-        }
-    }
     let room = cols.spark_x.saturating_sub(inner.x + 9) as usize;
     if room > 4 && !p.cmd.is_empty() {
         paint::put(
@@ -1923,30 +1853,6 @@ fn rate_short(bps: u64) -> String {
     }
 }
 
-/// How much wall-clock the visible window covers, from the session ring's own
-/// timestamps rather than an assumed tick interval.
-fn window_secs(h: &History, graph_w: u16) -> u64 {
-    let n = (graph_w as usize * 2).min(h.session.len());
-    if n < 2 {
-        return 0;
-    }
-    let newest = h.session.nth_back(0).map(|s| s.t);
-    let oldest = h.session.nth_back(n - 1).map(|s| s.t);
-    match (newest, oldest) {
-        (Some(a), Some(b)) => a.duration_since(b).map(|d| d.as_secs()).unwrap_or(0),
-        _ => 0,
-    }
-}
-
-fn fmt_secs(s: u64) -> String {
-    match s {
-        0 => "--".into(),
-        s if s < 90 => format!("{s}s"),
-        s if s < 5400 => format!("{}m", s / 60),
-        s => format!("{}h", s / 3600),
-    }
-}
-
 fn fmt_uptime(secs: u64) -> String {
     let d = secs / 86_400;
     let h = (secs % 86_400) / 3600;
@@ -2033,6 +1939,7 @@ mod tests {
             swap_total_bytes: 4 * 1024 * 1024 * 1024,
             swap_used_bytes: 0,
             pressure_level: None,
+            ..Default::default()
         };
         s.disk_io.read_rate = 128.0 * 1024.0 * 1024.0;
         s.disk_io.write_rate = 14.0 * 1024.0 * 1024.0;
@@ -2203,20 +2110,18 @@ mod tests {
     /// window — that is the whole point of `Series`.
     #[test]
     fn series_stats_describe_only_the_visible_window() {
-        // A 2-column graph holds 2 * SAMPLES_PER_COL samples; anything older
+        // A 2-column graph holds four samples; anything older
         // has scrolled off and must not colour the numbers printed beside it.
-        let n = 2 * SAMPLES_PER_COL;
+        let n = 4;
         let mut all = vec![9999u64];
-        all.extend((1..=n as u64).map(|v| v));
-        let s = Series::fixed(all, 2, 100);
+        all.extend(1..=n as u64);
+        let s = Series::fixed(all, 2, 0, 100);
         assert_eq!(s.vals.len(), n);
         assert_eq!(
             s.peak, n as u64,
             "peak must not come from scrolled-off history"
         );
         assert_eq!(s.cur, n as u64);
-        // Whatever the density, the plot always fills both sub-columns.
-        assert_eq!(s.plot().len(), 4);
     }
 
     /// A graph must be able to fill its full width from the ring behind it.
@@ -2226,7 +2131,7 @@ mod tests {
     fn the_history_ring_can_fill_the_widest_graph() {
         let l = Layout::reference();
         let widest = l.cpu.width - 2 - AX_GRAPH - 1;
-        let needed = widest as usize * SAMPLES_PER_COL;
+        let needed = widest as usize;
         let h = History::new(120);
         // Push more than the ring can hold, then check it still yields enough.
         let sn = Snapshot::default();
@@ -2466,7 +2371,10 @@ mod tests {
             let mut raw: Vec<&ProcTick> = sn.procs.iter().collect();
             raw.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
             let raw_ids: Vec<u32> = raw.iter().map(|p| p.pid).collect();
-            let banded_ids: Vec<u32> = sorted_procs(&sn, &h, &st).iter().map(|p| p.pid).collect();
+            let banded_ids: Vec<u32> = sorted_procs(&sn, &h, &st, 0)
+                .iter()
+                .map(|p| p.pid)
+                .collect();
             if !prev_raw.is_empty() {
                 raw_moves += prev_raw
                     .iter()
@@ -2486,6 +2394,32 @@ mod tests {
             banded_moves * 4 < raw_moves,
             "banded {banded_moves} vs raw {raw_moves} — hysteresis is not earning its keep"
         );
+    }
+
+    #[test]
+    fn looking_back_ranks_by_the_load_at_that_moment() {
+        let mk = |a: f32, b: f32| {
+            let mut sn = Snapshot::default();
+            sn.procs = [(1, a), (2, b)]
+                .map(|(pid, cpu_pct)| ProcTick {
+                    pid,
+                    cpu_pct,
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect();
+            sn
+        };
+        let (then, now) = (mk(5.0, 900.0), mk(50.0, 0.0));
+        let mut h = History::new(64);
+        h.push(&then);
+        for _ in 0..20 {
+            h.push(&now);
+        }
+        let st = DenseState::default();
+        assert_eq!(sorted_procs(&now, &h, &st, 0)[0].pid, 1);
+        assert_eq!(sorted_procs(&then, &h, &st, 20)[0].pid, 2);
+        assert_eq!(*st.order.borrow(), [1, 2], "the live order is kept");
     }
 
     /// Stability must not become stickiness: a process that genuinely takes off
@@ -2509,18 +2443,22 @@ mod tests {
         for _ in 0..10 {
             let sn = mk(1.0);
             h.push(&sn);
-            sorted_procs(&sn, &h, &st);
+            sorted_procs(&sn, &h, &st, 0);
         }
-        assert_ne!(sorted_procs(&mk(1.0), &h, &st)[0].pid, 104, "idle proc led");
+        assert_ne!(
+            sorted_procs(&mk(1.0), &h, &st, 0)[0].pid,
+            104,
+            "idle proc led"
+        );
         // Now it goes hot.
         for _ in 0..6 {
             let sn = mk(95.0);
             h.push(&sn);
-            sorted_procs(&sn, &h, &st);
+            sorted_procs(&sn, &h, &st, 0);
         }
         let sn = mk(95.0);
         assert_eq!(
-            sorted_procs(&sn, &h, &st)[0].pid,
+            sorted_procs(&sn, &h, &st, 0)[0].pid,
             104,
             "a process at 95% must lead the table"
         );
@@ -2603,9 +2541,9 @@ mod tests {
             term.draw(|f| render(f, &app, &s)).unwrap();
             row(term.backend().buffer(), 10)
         };
-        assert!(render_with(Some(100)).contains("throttle none"));
-        assert!(render_with(Some(60)).contains("throttle ACTIVE"));
-        assert!(!render_with(None).contains("throttle"));
+        assert!(!render_with(Some(100)).contains("throttled"));
+        assert!(render_with(Some(60)).contains("throttled to 60%"));
+        assert!(!render_with(None).contains("throttled"));
     }
 
     #[test]

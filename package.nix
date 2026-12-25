@@ -40,7 +40,7 @@ rustPlatform.buildRustPackage {
   buildInputs = [ libpcap ];
 
   meta = {
-    description = "Single-host, read-only system diagnostics TUI. Twelve tabs covering CPU, memory, disks, processes, GPU, power, services, network, plus a Timeline scrubber and an Insights anomaly engine. Sibling to netwatch.";
+    description = "Single-host, read-only system diagnostics TUI. Eleven tabs covering CPU, memory, disks, processes, GPU, power, services, network, plus a Timeline scrubber and an Insights anomaly engine. Sibling to netwatch.";
     homepage = "https://github.com/matthart1983/syswatch";
     license = lib.licenses.mit;
     mainProgram = "syswatch";

@@ -15,6 +15,68 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+### Added
+
+- A vertical marker on every history graph shows the sample you are looking
+  at, in the live history and in `--replay`, in every tab and in Lite and
+  Dense (#67).
+- Looking back works everywhere: `←` `→` `Home` `End` move every number, table,
+  graph and finding to the same moment. The moment stays put while new samples
+  arrive, for up to 480 samples, and the header shows its time and age.
+- Incidents. A finding that lasts is one incident with a start and a duration.
+  `[` and `]` jump between them, and the Timeline lists them and compares the
+  programs at that moment with those before it started.
+- Mouse support. Click a tab or an Overview box to open it, a row to select it
+  and again to open it, an incident to go to it, and a history graph to look
+  at that moment. The wheel moves the selection. Terminals then need Shift
+  held to select text; `mouse = false` in the config or the settings popup
+  turns it off.
+- A line under the tabs, and in Lite and Dense, says what is going on.
+- Rules for a busy CPU, a hot machine and a sudden rise in used memory. When no
+  process holds the new memory, as with files written to a tmpfs, it says so.
+- Procs folds processes into programs and has a CPU history per row. `Enter`
+  opens a program, `G` goes back to one row per process. CPU used by processes
+  too short-lived to be listed gets its own row instead of going missing.
+- Processes, CPU% and memory per service on Linux.
+- Memory, Disks and GPU list the programs using them, with their history.
+- Recordings also store shared memory, disk busy time, shared GPU memory and
+  each process's service. Older versions can still read them.
+
+### Changed
+
+- Graphs give each sample a single column of dots, in every view, so they show
+  twice the history in the same width. This `dots` style is now the default;
+  `g` or `graph_style = "bars"` gives one character per sample.
+- The help scrolls when it does not fit the terminal.
+- The settings popup explains the selected setting, says whether the settings
+  are saved, and works with the mouse. `Enter` changes a choice, and errors no
+  longer look like confirmations.
+- The live session keeps 240 samples to look back through, up from 120.
+- The session uses much less memory with many processes: samples share the
+  record of a process that has not changed.
+- The Filesystems tab is now part of Disks, and `--tab fs` opens Disks. The
+  tabs after it move up one key, so there is no gap: Procs `5`, GPU `6`, Power
+  `7`, Services `8`, Net `9`, Timeline `0`, Insights `-`. Mounts of one volume share a row.
+- `--replay` opens on the Timeline unless `--tab` says otherwise.
+- Services sorts by memory by default and hides units that are not needed now;
+  `a` shows all.
+- Lite shows one row per program.
+- Rule titles and severities changed, which affects scripts that match the
+  text of `syswatch insights` and `why`. One process filling one core of many
+  is no longer critical, and an io stall is not blamed on a disk that is idle.
+
+### Fixed
+
+- Looking back during a live session drifted forward by one sample per tick,
+  and graphs, the Overview tiles and Insights kept showing the newest data.
+- Per-process GPU use and memory on Linux were counted once per open file
+  descriptor instead of once per client.
+- Integrated GPUs that borrow system memory were reported as nearly out of
+  graphics memory.
+- The Timeline cut off the newest samples.
+- Graph fade under the `terminal` theme drew guide lines and no fade. It now
+  dims the older half of each graph and draws no guide lines.
+
 ## [0.14.8] - 2026-12-23
 
 ### Fixed

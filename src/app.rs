@@ -4,7 +4,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::Terminal;
@@ -12,16 +15,17 @@ use ratatui::Terminal;
 use std::collections::HashMap;
 
 pub use crate::collect::Snapshot;
-use crate::collect::{CollectorHandle, Ring};
+use crate::collect::{CollectorHandle, ProcTick, QuickMap, Ring};
+use crate::ui::mouse::Hit;
 // Only the tests drive a `Collector` directly; live sampling goes through
 // the worker thread.
 #[cfg(test)]
 use crate::collect::Collector;
 use crate::config::{SyswatchConfig, MAX_TICK_MS, MIN_TICK_MS};
-use crate::insights::{self, Insight};
+use crate::insights::{self, Incidents, Insight};
 use crate::tabs;
 use crate::ui::chrome;
-use crate::ui::graph::GraphStyle;
+use crate::ui::graph::{GraphStyle, Window};
 use crate::ui::tty;
 
 pub struct Options {
@@ -29,6 +33,9 @@ pub struct Options {
     /// Source of truth for tick_ms / theme / graph_style / default_tab.
     /// CLI overrides are applied to this struct in main() before handoff.
     pub config: SyswatchConfig,
+    /// The config without those overrides, so the settings popup can tell
+    /// whether what is in use is also what is saved.
+    pub saved_config: SyswatchConfig,
     /// A `--replay` invocation. When Some, the run loop skips live
     /// collection entirely and the user scrubs through the recorded
     /// ticks instead. `total` is a cheap pre-count (`recording::count`)
@@ -51,8 +58,14 @@ pub struct ReplaySource {
     pub total: usize,
 }
 
-/// Number of CPU-usage samples kept per process for the inline Procs sparkline.
-pub const PROC_CPU_SPARK_LEN: usize = 64;
+/// Snapshots the live session keeps to look back through.
+pub const SESSION_CAP: usize = 240;
+
+/// How far the session may grow while the user is looking back. New samples
+/// keep arriving, and the moment on screen must not be pushed out from under
+/// them the second it becomes the oldest. A snapshot can exceed 100 KB, so
+/// this is bounded too.
+const PINNED_SESSION_CAP: usize = 480;
 
 pub struct History {
     /// Aggregate CPU usage % (0..100), one sample per tick.
@@ -100,12 +113,6 @@ pub struct History {
     /// are pruned. Values are 0..100. The runaway-proc heuristic reads this
     /// to find processes whose load is sustained, not transient.
     pub proc_cpu_ewma: HashMap<u32, f32>,
-    /// Per-pid short CPU-usage history (0..1, raw cpu_pct/100) for the
-    /// btop-style inline sparkline in the Procs tab (issue #10) and the Dense
-    /// view's much wider `60s` column — at the old depth of 8 that column drew
-    /// four characters into a 28-column field. Bounded to `PROC_CPU_SPARK_LEN`
-    /// samples each; pruned to live pids every tick.
-    pub proc_cpu_history: HashMap<u32, Ring<f32>>,
     /// Per-pid billed-power EWMA (macOS) — smooths the 2s sampler so
     /// the energy-hog insight doesn't fire on one busy window.
     pub proc_power_ewma: HashMap<u32, f32>,
@@ -117,6 +124,21 @@ pub struct History {
     /// recorded at a different rate than it was captured at.
     /// Only procs the memory sampler covers (top-N by RSS) are tracked.
     pub proc_mem_track: HashMap<u32, (u64, SystemTime, u64)>,
+    /// When each sample was taken, as deep as the metric series, so a graph
+    /// can put clock times under a window the session ring no longer covers.
+    pub times: Ring<SystemTime>,
+    /// Hottest sensor in °C, whole-machine watts and fastest fan in rpm. NaN
+    /// on ticks that didn't report one.
+    pub hottest: Ring<f32>,
+    pub power_w: Ring<f32>,
+    pub fan_rpm: Ring<f32>,
+    /// Findings of every tick, in step with `session`, so looking back shows
+    /// what was raised then and not what is raised now.
+    pub findings: Ring<Vec<Insight>>,
+    /// Findings joined into runs with a start and an end.
+    pub incidents: Incidents,
+    /// Samples taken since the start. The newest one is tick `ticks - 1`.
+    pub ticks: u64,
     /// Full session: every snapshot pushed in order. Bounded — sized to
     /// match the metric rings so scrubbing stays in sync. The Timeline tab
     /// drives scrubbing; other tabs read App::displayed_snap().
@@ -133,10 +155,10 @@ pub struct History {
 /// the session ring has to stay short. The scalar series are eight bytes a
 /// sample, so keeping thousands of them costs a couple of hundred KB in total.
 ///
-/// Sizing these rings to the session ring's 120 left the Dense view's cpu graph
+/// Sizing these rings to the session ring's depth left the Dense view's cpu graph
 /// permanently half-blank — it wanted more samples than the ring had ever kept,
 /// so no amount of waiting could fill it. This has to comfortably exceed the
-/// widest graph anyone will ever draw (see `dense::SAMPLES_PER_COL`).
+/// widest graph anyone will ever draw (see `GraphStyle::per_cell`).
 const SERIES_CAP: usize = 2048;
 
 impl History {
@@ -159,9 +181,15 @@ impl History {
             gpu_util_by_name: HashMap::new(),
             gpu_vram_by_name: HashMap::new(),
             proc_cpu_ewma: HashMap::new(),
-            proc_cpu_history: HashMap::new(),
             proc_power_ewma: HashMap::new(),
             proc_mem_track: HashMap::new(),
+            times: Ring::new(scap),
+            hottest: Ring::new(scap),
+            power_w: Ring::new(scap),
+            fan_rpm: Ring::new(scap),
+            findings: Ring::new(cap),
+            incidents: Incidents::default(),
+            ticks: 0,
             session: Ring::new(cap),
             // `cap` backs the lazily-created series (per-core, per-GPU), so it
             // is the SERIES depth, not the session depth.
@@ -169,7 +197,74 @@ impl History {
         }
     }
 
+    /// Take in one sample and judge it: [`push`](Self::push), then run the
+    /// rules and file their findings under this tick.
+    pub(crate) fn ingest(&mut self, snap: &Snapshot) {
+        self.push(snap);
+        let found = insights::compute(self, snap);
+        self.incidents.record(self.ticks - 1, snap.t, &found);
+        self.findings.push(found);
+    }
+
+    /// The tick number of the sample `back` before the newest.
+    pub fn tick_at(&self, back: usize) -> u64 {
+        self.ticks.saturating_sub(1 + back as u64)
+    }
+
+    /// How far back tick `tick` is, or `None` once its snapshot is gone.
+    pub fn back_to(&self, tick: u64) -> Option<usize> {
+        let back = self.ticks.checked_sub(1)?.checked_sub(tick)? as usize;
+        (back < self.session.len()).then_some(back)
+    }
+
+    fn set_session_cap(&mut self, cap: usize) {
+        self.session.set_cap(cap);
+        self.findings.set_cap(cap);
+    }
+
+    /// One value per process or program over a graph's window of the session,
+    /// summed over the processes that share a key; those without one are left
+    /// out, which is much faster than adding up rows nobody sees. NaN where a key has no
+    /// process, so something that started late or ended early shows as such.
+    ///
+    /// Read from the snapshots rather than kept in rings per process: a ring
+    /// that is pruned when its process exits can't show what that process did
+    /// before it ended.
+    pub fn proc_series<'a, K: std::hash::Hash + Eq>(
+        &'a self,
+        win: &Window,
+        key: impl Fn(&'a ProcTick) -> Option<K>,
+        value: impl Fn(&ProcTick) -> f32,
+    ) -> QuickMap<K, Vec<f32>> {
+        let width = win.end - win.start;
+        let mut out: QuickMap<K, Vec<f32>> = QuickMap::default();
+        for (i, snap) in self.session.iter().skip(win.start).take(width).enumerate() {
+            for p in &snap.procs {
+                let Some(k) = key(p) else {
+                    continue;
+                };
+                let v = value(p);
+                let slot = &mut out.entry(k).or_insert_with(|| vec![f32::NAN; width])[i];
+                *slot = if slot.is_nan() { v } else { *slot + v };
+            }
+        }
+        out
+    }
+
     pub(crate) fn push(&mut self, snap: &Snapshot) {
+        self.ticks += 1;
+        self.times.push(snap.t);
+        self.hottest
+            .push(snap.hottest_sensor().map_or(f32::NAN, |z| z.temp_c));
+        self.power_w
+            .push(snap.power.system_power_w.unwrap_or(f32::NAN));
+        self.fan_rpm.push(
+            snap.power
+                .fans
+                .iter()
+                .map(|f| f.rpm as f32)
+                .fold(f32::NAN, f32::max),
+        );
         // Mirror the snapshot into the session ring so scrubbing has full data.
         self.session.push(snap.clone());
         self.cpu.push(snap.cpu.usage_pct);
@@ -213,7 +308,27 @@ impl History {
         // a sample when the device actually reports util, so a device that
         // never exposes it stays absent from the map (honest "no data" rather
         // than a flat-zero line that looks like a genuinely idle GPU).
+        // A known device that skips a tick gets a NaN, which keeps its series in
+        // step with the others: the cursor counts samples back from the newest.
         let cap = self.cap;
+        for (name, ring) in &mut self.gpu_util_by_name {
+            if !snap
+                .gpus
+                .iter()
+                .any(|g| g.name == *name && g.util_pct.is_some())
+            {
+                ring.push(f32::NAN);
+            }
+        }
+        for (name, ring) in &mut self.gpu_vram_by_name {
+            if !snap
+                .gpus
+                .iter()
+                .any(|g| g.name == *name && g.vram_used_bytes.is_some())
+            {
+                ring.push(f32::NAN);
+            }
+        }
         for g in &snap.gpus {
             if let Some(u) = g.util_pct {
                 self.gpu_util_by_name
@@ -228,10 +343,12 @@ impl History {
             // VRAM history stays empty on every Apple Silicon Mac even though
             // `vram_used_bytes` is reported every tick.
             if let Some(used) = g.vram_used_bytes {
-                let total = g
-                    .vram_total_bytes
-                    .filter(|t| *t > 0)
-                    .unwrap_or(snap.mem.total_bytes);
+                let (used, total) = insights::gpu_memory(g).unwrap_or((
+                    used,
+                    g.vram_total_bytes
+                        .filter(|t| *t > 0)
+                        .unwrap_or(snap.mem.total_bytes),
+                ));
                 if total > 0 {
                     self.gpu_vram_by_name
                         .entry(g.name.clone())
@@ -254,20 +371,6 @@ impl History {
             next.insert(proc_.pid, ewma);
         }
         self.proc_cpu_ewma = next;
-
-        // Per-pid CPU-usage history for the Procs sparkline (issue #10).
-        // Move existing rings forward, append this tick's raw sample
-        // (cpu_pct/100, clamped), and drop rings for pids that have exited.
-        let mut next_hist: HashMap<u32, Ring<f32>> = HashMap::with_capacity(snap.procs.len());
-        for proc_ in &snap.procs {
-            let mut ring = self
-                .proc_cpu_history
-                .remove(&proc_.pid)
-                .unwrap_or_else(|| Ring::new(PROC_CPU_SPARK_LEN));
-            ring.push((proc_.cpu_pct / 100.0).clamp(0.0, 1.0));
-            next_hist.insert(proc_.pid, ring);
-        }
-        self.proc_cpu_history = next_hist;
 
         // Billed-power EWMA, same alpha and same prune-to-live rule.
         let mut next_power: HashMap<u32, f32> = HashMap::new();
@@ -306,7 +409,6 @@ pub enum TabId {
     Cpu,
     Memory,
     Disks,
-    Fs,
     Procs,
     Gpu,
     Power,
@@ -321,7 +423,6 @@ pub const ALL_TABS: &[TabId] = &[
     TabId::Cpu,
     TabId::Memory,
     TabId::Disks,
-    TabId::Fs,
     TabId::Procs,
     TabId::Gpu,
     TabId::Power,
@@ -331,6 +432,10 @@ pub const ALL_TABS: &[TabId] = &[
     TabId::Insights,
 ];
 
+fn tab_for_key(c: char) -> Option<TabId> {
+    ALL_TABS.iter().copied().find(|t| t.glyph().chars().eq([c]))
+}
+
 impl TabId {
     pub fn glyph(&self) -> &'static str {
         match self {
@@ -338,14 +443,13 @@ impl TabId {
             TabId::Cpu => "2",
             TabId::Memory => "3",
             TabId::Disks => "4",
-            TabId::Fs => "5",
-            TabId::Procs => "6",
-            TabId::Gpu => "7",
-            TabId::Power => "8",
-            TabId::Services => "9",
-            TabId::Net => "0",
-            TabId::Timeline => "-",
-            TabId::Insights => "+",
+            TabId::Procs => "5",
+            TabId::Gpu => "6",
+            TabId::Power => "7",
+            TabId::Services => "8",
+            TabId::Net => "9",
+            TabId::Timeline => "0",
+            TabId::Insights => "-",
         }
     }
     /// Tabs whose main table can be narrowed with the `/` (or `f`) filter.
@@ -361,7 +465,6 @@ impl TabId {
             TabId::Cpu => "CPU",
             TabId::Memory => "Memory",
             TabId::Disks => "Disks",
-            TabId::Fs => "FS",
             TabId::Procs => "Procs",
             TabId::Gpu => "GPU",
             TabId::Power => "Power",
@@ -376,15 +479,15 @@ impl TabId {
             "overview" | "1" => Some(TabId::Overview),
             "cpu" | "2" => Some(TabId::Cpu),
             "memory" | "mem" | "3" => Some(TabId::Memory),
-            "disks" | "disk" | "4" => Some(TabId::Disks),
-            "fs" | "filesystems" | "5" => Some(TabId::Fs),
-            "procs" | "processes" | "6" => Some(TabId::Procs),
-            "gpu" | "7" => Some(TabId::Gpu),
-            "power" | "8" => Some(TabId::Power),
-            "services" | "9" => Some(TabId::Services),
-            "net" | "network" | "0" => Some(TabId::Net),
-            "timeline" | "-" => Some(TabId::Timeline),
-            "insights" | "+" => Some(TabId::Insights),
+            // FS was a tab of its own until 0.15; its name still works.
+            "disks" | "disk" | "4" | "fs" | "filesystems" => Some(TabId::Disks),
+            "procs" | "processes" | "5" => Some(TabId::Procs),
+            "gpu" | "6" => Some(TabId::Gpu),
+            "power" | "7" => Some(TabId::Power),
+            "services" | "8" => Some(TabId::Services),
+            "net" | "network" | "9" => Some(TabId::Net),
+            "timeline" | "0" => Some(TabId::Timeline),
+            "insights" | "-" => Some(TabId::Insights),
             _ => None,
         }
     }
@@ -435,15 +538,22 @@ impl ProcSort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceSort {
+    Memory,
     Name,
     Status,
     Pid,
 }
 
 impl ServiceSort {
-    pub const ALL: [ServiceSort; 3] = [ServiceSort::Name, ServiceSort::Status, ServiceSort::Pid];
+    pub const ALL: [ServiceSort; 4] = [
+        ServiceSort::Memory,
+        ServiceSort::Name,
+        ServiceSort::Status,
+        ServiceSort::Pid,
+    ];
     pub fn label(&self) -> &'static str {
         match self {
+            ServiceSort::Memory => "memory",
             ServiceSort::Name => "name",
             ServiceSort::Status => "status",
             ServiceSort::Pid => "pid",
@@ -520,8 +630,6 @@ pub struct LiteState {
     pub detail_open: bool,
     pub filter_input: bool,
     pub filter_text: String,
-    /// Threshold debounce for the alert state, advanced once per sample.
-    pub alerts: crate::ui::lite::AlertTracker,
 }
 
 pub struct App {
@@ -542,17 +650,30 @@ pub struct App {
     pub snap: Option<Snapshot>,
     pub proc_sort: ProcSort,
     pub proc_sel: usize,
+    /// What the cursor on Procs is on. The table re-sorts every tick, so an
+    /// index alone would slide onto another process.
+    pub proc_key: Option<crate::tabs::procs::RowKey>,
+    /// Procs shows one row per program, which open into their processes.
+    pub proc_grouped: bool,
+    /// Programs opened on Procs.
+    pub proc_open: std::collections::HashSet<String>,
     /// Whether the Procs tab shows its drill-in detail pane (which carries the
     /// selected process's started date and other per-proc detail). Toggled
     /// with `d`; off reclaims those rows for the process list (issue #13).
     pub proc_show_detail: bool,
     pub service_sort: ServiceSort,
     pub service_sel: usize,
-    pub insights: Vec<Insight>,
-    /// Scrub offset in ticks back from "now" (0 = live). Driven by Timeline's
-    /// arrow keys; clamped to session length. Affects every tab via
-    /// App::displayed_snap.
+    /// Services lists every unit, not only the failed and running ones.
+    pub services_all: bool,
+    /// Cursor on Insights: current findings first, then past incidents.
+    pub insight_sel: usize,
+    /// Which moment every view shows, in ticks back from the newest (0 =
+    /// live). It names one snapshot: [`App::ingest`] moves it along as new
+    /// samples arrive, so what is on screen holds still until a key moves it.
     pub scrub_offset: usize,
+    /// The moment the user was looking at has left the kept session, and the
+    /// oldest one still kept is shown instead.
+    pub pin_lost: bool,
     /// Chart rendering style. Toggled with `g`. Affects every multi-row
     /// sparkline tile (CPU/Net/Disks aggregates, Overview KPIs).
     pub graph_style: GraphStyle,
@@ -573,9 +694,10 @@ pub struct App {
     pub settings_editing: bool,
     /// Buffer for in-progress text edits.
     pub settings_edit_buf: String,
-    /// Status line shown under the popup body — "saved", validation
-    /// errors, etc.
-    pub settings_status: Option<String>,
+    /// What the last save or edit came to, shown instead of the description.
+    pub settings_status: Option<Result<String, String>>,
+    /// The settings as they are on disk.
+    pub saved_config: SyswatchConfig,
 
     /// Transient status flash shown in the footer — used by the `S`
     /// snapshot command to confirm the dump path. `(message, expires_at)`.
@@ -584,6 +706,9 @@ pub struct App {
     /// Whether the `?` help popup is open. Absorbs all input while true
     /// (Esc / `?` to close).
     pub help_active: bool,
+    /// First line of the help on screen. Drawing it puts a value past the
+    /// end back in range.
+    pub help_scroll: std::cell::Cell<usize>,
 
     // ── Table filter (`/` or `f` key) ───────────────────────────────────
     /// True while the user is typing into the filter input box. Esc
@@ -613,6 +738,9 @@ pub struct App {
     /// True once the collector thread has ended while the session is still
     /// up. The data on screen stops being live from then on.
     pub collector_stalled: bool,
+
+    /// Where the last frame put the things that can be clicked.
+    pub hits: crate::ui::mouse::Hits,
 }
 
 impl App {
@@ -622,6 +750,7 @@ impl App {
     pub fn graph_opts(&self) -> crate::ui::graph::GraphOpts {
         crate::ui::graph::GraphOpts {
             fade: self.user_config.graph_fade,
+            back: self.scrub_offset,
         }
     }
 
@@ -632,6 +761,95 @@ impl App {
             self.snap.as_ref()
         }
     }
+    /// Take in a live sample without moving the moment on screen.
+    pub(crate) fn ingest(&mut self, s: Snapshot) {
+        if self.scrub_offset > 0 {
+            let kept = self.history.session.len();
+            if self.scrub_offset + 1 >= kept && kept < PINNED_SESSION_CAP {
+                self.history
+                    .set_session_cap((kept + 1).max(self.history.session.cap()));
+            }
+        }
+        self.history.ingest(&s);
+        if self.scrub_offset > 0 {
+            let oldest = self.history.session.len() - 1;
+            self.pin_lost = self.scrub_offset + 1 > oldest;
+            self.scrub_offset = (self.scrub_offset + 1).min(oldest);
+        }
+        self.snap = Some(s);
+    }
+
+    /// Show the snapshot `back` ticks before the newest, on every view.
+    pub(crate) fn look_at(&mut self, back: usize) {
+        self.scrub_offset = back.min(self.history.session.len().saturating_sub(1));
+        self.pin_lost = false;
+        if self.scrub_offset == 0 && !self.replay_mode {
+            self.history.set_session_cap(SESSION_CAP);
+        }
+    }
+
+    /// Keys that choose the moment on screen. Shared by Full, Lite and Dense.
+    fn handle_moment_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Left => self.look_at(self.scrub_offset + 1),
+            KeyCode::Right => self.look_at(self.scrub_offset.saturating_sub(1)),
+            KeyCode::Home => self.look_at(usize::MAX),
+            KeyCode::End => self.look_at(0),
+            KeyCode::Char('[') => {
+                let here = self.history.tick_at(self.scrub_offset);
+                let start = self.history.incidents.before(here).map(|i| i.start);
+                match start {
+                    None => self.flash("no earlier incident in this session"),
+                    Some(tick) => match self.history.back_to(tick) {
+                        Some(back) => self.look_at(back),
+                        None => self.flash("the previous incident is older than the kept history"),
+                    },
+                }
+            }
+            KeyCode::Char(']') => {
+                let here = self.history.tick_at(self.scrub_offset);
+                let next = self.history.incidents.after(here).map(|i| i.start);
+                let back = next.and_then(|tick| self.history.back_to(tick));
+                self.look_at(back.unwrap_or(0));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The status flash, until it expires.
+    pub fn flash_text(&self) -> Option<&str> {
+        self.footer_flash
+            .as_ref()
+            .filter(|(_, expires)| Instant::now() < *expires)
+            .map(|(msg, _)| msg.as_str())
+    }
+
+    pub(crate) fn flash(&mut self, msg: impl Into<String>) {
+        self.footer_flash = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    /// What the rules found at the moment on screen.
+    pub fn displayed_findings(&self) -> &[Insight] {
+        self.history
+            .findings
+            .nth_back(self.scrub_offset)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The window a graph `width` columns wide shows of a per-process series,
+    /// which reaches as far back as the kept snapshots do.
+    pub fn session_window(&self, width: u16) -> Window {
+        self.window(self.history.session.len(), width)
+    }
+
+    /// The part of a series `len` samples long that a graph `width` cells wide
+    /// shows.
+    pub fn window(&self, len: usize, width: u16) -> Window {
+        let per = self.graph_style.per_cell();
+        Window::new(len, width as usize, self.scrub_offset, per)
+    }
+
     pub fn live_state(&self) -> LiveState {
         if self.replay_mode {
             return LiveState::Replay;
@@ -654,8 +872,8 @@ impl App {
         // Theme is already applied globally in main(). Resolve graph_style
         // from the same config.
         let graph_style = match config.graph_style.to_lowercase().as_str() {
-            "dots" => GraphStyle::Dots,
-            _ => GraphStyle::Bars,
+            "bars" => GraphStyle::Bars,
+            _ => GraphStyle::Dots,
         };
         Self {
             active: start,
@@ -664,16 +882,22 @@ impl App {
             lite: LiteState::default(),
             dense: crate::ui::dense::DenseState::default(),
             last_area: Rect::new(0, 0, 0, 0),
-            history: History::new(120),
+            history: History::new(SESSION_CAP),
             snap: None,
             proc_sort: ProcSort::Cpu,
             proc_sel: 0,
+            proc_key: None,
+            proc_grouped: true,
+            proc_open: Default::default(),
             proc_show_detail: true,
-            service_sort: ServiceSort::Name,
+            service_sort: ServiceSort::Memory,
             service_sel: 0,
-            insights: Vec::new(),
+            services_all: false,
+            insight_sel: 0,
             scrub_offset: 0,
+            pin_lost: false,
             graph_style,
+            saved_config: config.clone(),
             user_config: config,
             settings_active: false,
             settings_cursor: 0,
@@ -682,12 +906,14 @@ impl App {
             settings_status: None,
             footer_flash: None,
             help_active: false,
+            help_scroll: Default::default(),
             filter_input: false,
             filter_buf: String::new(),
             filter_active: None,
             recorder: None,
             replay_mode: false,
             collector_stalled: false,
+            hits: Default::default(),
         }
     }
 
@@ -726,11 +952,9 @@ impl App {
         }
 
         let count = match self.displayed_snap() {
-            Some(snap) => lite::filter_procs(
-                lite::collect_procs(snap, &self.history),
-                &self.lite.filter_text,
-            )
-            .len(),
+            Some(snap) => {
+                lite::filter_procs(lite::collect_procs(snap), &self.lite.filter_text).len()
+            }
             None => 0,
         };
         let visible = lite::Layout::new(self.last_area).visible_procs(self.lite.detail_open);
@@ -772,6 +996,7 @@ impl App {
             (KeyCode::Up, _) | (KeyCode::Char('k'), _) => {
                 self.lite.selected = self.lite.selected.saturating_sub(1);
             }
+            (code, _) if self.handle_moment_key(code) => {}
             _ => {}
         }
 
@@ -795,10 +1020,9 @@ impl App {
         // Resolve the cursor against the same order the table draws, so moving
         // the selection and rendering it can never disagree.
         let procs: Vec<u32> = self
-            .snap
-            .as_ref()
+            .displayed_snap()
             .map(|s| {
-                crate::ui::dense::sorted_procs(s, &self.history, &self.dense)
+                crate::ui::dense::sorted_procs(s, &self.history, &self.dense, self.scrub_offset)
                     .iter()
                     .map(|p| p.pid)
                     .collect()
@@ -847,14 +1071,13 @@ impl App {
                 }
             }
             (KeyCode::Up, _) | (KeyCode::Char('k'), _) => goto(self, cur.saturating_sub(1)),
-            (KeyCode::Home, _) => goto(self, 0),
-            (KeyCode::End, _) => goto(self, count.saturating_sub(1)),
             (KeyCode::PageDown, _) => {
                 if count > 0 {
                     goto(self, (cur + visible).min(count - 1));
                 }
             }
             (KeyCode::PageUp, _) => goto(self, cur.saturating_sub(visible)),
+            (code, _) if self.handle_moment_key(code) => {}
             _ => {}
         }
         false
@@ -872,12 +1095,135 @@ impl App {
         self.user_config.view = self.view_mode.name().into();
     }
 
+    /// Move the Procs cursor by `by` rows and remember what it lands on.
+    fn move_proc(&mut self, by: isize) {
+        let Some(snap) = self.displayed_snap() else {
+            return;
+        };
+        let rows = crate::tabs::procs::rows(self, snap);
+        let at = crate::tabs::procs::selected(self, &rows);
+        let to = at
+            .saturating_add_signed(by)
+            .min(rows.len().saturating_sub(1));
+        let key = rows.get(to).map(|r| r.key());
+        self.proc_sel = to;
+        self.proc_key = key;
+    }
+
     /// Send every filterable tab's cursor back to the top. The filter is
     /// shared across tabs, so changing it invalidates each of their
     /// selections — not just the one currently on screen.
     fn reset_filtered_selection(&mut self) {
         self.proc_sel = 0;
+        self.proc_key = None;
         self.service_sel = 0;
+    }
+
+    fn close_help(&mut self) {
+        self.help_active = false;
+        self.help_scroll.set(0);
+    }
+
+    fn handle_help_key(&mut self, code: KeyCode) {
+        let at = self.help_scroll.get();
+        self.help_scroll.set(match code {
+            KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => at.saturating_add(1),
+            KeyCode::PageUp => at.saturating_sub(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => at.saturating_add(10),
+            KeyCode::Home => 0,
+            KeyCode::End => usize::MAX,
+            _ => at,
+        });
+    }
+
+    /// Clicks and the wheel. Returns whether anything may have changed.
+    fn handle_mouse(&mut self, m: MouseEvent) -> bool {
+        let wheel = match m.kind {
+            MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) => None,
+            _ => return false,
+        };
+        if self.help_active {
+            // A click anywhere puts the help away, and does nothing else.
+            match wheel {
+                Some(code) => (0..3).for_each(|_| self.handle_help_key(code)),
+                None => self.close_help(),
+            }
+            return true;
+        }
+        if let Some(code) = wheel {
+            let lines = if self.settings_active { 1 } else { 3 };
+            for _ in 0..lines {
+                self.handle_key(KeyEvent::from(code));
+            }
+            return true;
+        }
+        if self.settings_active {
+            // Nothing behind the popup can be clicked, and a click doesn't
+            // drop a number that is being typed.
+            let Some((_, Hit::Setting(i))) = self.hits.at(m.column, m.row) else {
+                return false;
+            };
+            if self.settings_editing {
+                return false;
+            }
+            if i == self.settings_cursor {
+                self.handle_settings_key(KeyEvent::from(KeyCode::Enter));
+            }
+            self.settings_cursor = i;
+            self.settings_status = None;
+            return true;
+        }
+        let Some((area, hit)) = self.hits.at(m.column, m.row) else {
+            return false;
+        };
+        // A click ends typing, and keeps the filter.
+        self.filter_input = false;
+        match hit {
+            Hit::Tab(tab) => self.active = tab,
+            Hit::Newest => self.look_at(0),
+            Hit::Graph(len) => {
+                let col = (m.column - area.x) as usize;
+                if let Some(sample) = self.window(len, area.width).sample_at(col) {
+                    let back = len - 1 - sample;
+                    // A graph can reach further back than whole snapshots do.
+                    if back >= self.history.session.len() {
+                        self.flash("the kept history starts here");
+                    }
+                    self.look_at(back);
+                }
+            }
+            Hit::Incident(tick) => match self.history.back_to(tick) {
+                Some(back) => self.look_at(back),
+                None => self.flash("that moment is older than the kept history"),
+            },
+            // The first click selects, a second one opens, like Enter.
+            Hit::Proc(i) => {
+                let Some(snap) = self.displayed_snap() else {
+                    return true;
+                };
+                let rows = crate::tabs::procs::rows(self, snap);
+                let key = rows.get(i).map(|r| r.key());
+                if key.is_some() && key == self.proc_key {
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                    return true;
+                }
+                self.proc_sel = i;
+                self.proc_key = key;
+            }
+            Hit::Service(i) => self.service_sel = i,
+            // Only while the popup is open, which is dealt with above.
+            Hit::Setting(_) => {}
+            Hit::Finding(i) => {
+                if self.insight_sel == i {
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                }
+                self.insight_sel = i;
+            }
+        }
+        true
     }
 
     fn handle_key(&mut self, k: KeyEvent) -> bool {
@@ -947,8 +1293,8 @@ impl App {
         if self.help_active {
             match (k.code, k.modifiers) {
                 (KeyCode::Char('c'), KeyModifiers::CONTROL) => return true,
-                (KeyCode::Esc, _) | (KeyCode::Char('?'), _) => self.help_active = false,
-                _ => {}
+                (KeyCode::Esc, _) | (KeyCode::Char('?'), _) => self.close_help(),
+                (code, _) => self.handle_help_key(code),
             }
             return false;
         }
@@ -1014,45 +1360,71 @@ impl App {
             // `V` walks Full → Lite → Dense.
             (KeyCode::Char('L'), _) => self.view_mode = ViewMode::Lite,
             (KeyCode::Char('V'), _) | (KeyCode::Char('v'), _) => self.cycle_view(),
-            (KeyCode::Char('1'), _) => self.active = TabId::Overview,
-            (KeyCode::Char('2'), _) => self.active = TabId::Cpu,
-            (KeyCode::Char('3'), _) => self.active = TabId::Memory,
-            (KeyCode::Char('4'), _) => self.active = TabId::Disks,
-            (KeyCode::Char('5'), _) => self.active = TabId::Fs,
-            (KeyCode::Char('6'), _) => self.active = TabId::Procs,
-            (KeyCode::Char('7'), _) => self.active = TabId::Gpu,
-            (KeyCode::Char('8'), _) => self.active = TabId::Power,
-            (KeyCode::Char('9'), _) => self.active = TabId::Services,
-            (KeyCode::Char('0'), _) => self.active = TabId::Net,
-            (KeyCode::Char('-'), _) => self.active = TabId::Timeline,
-            (KeyCode::Char('+') | KeyCode::Char('='), _) => self.active = TabId::Insights,
+            // The key each tab shows in the bar.
+            (KeyCode::Char(c), _) if tab_for_key(c).is_some() => {
+                self.active = tab_for_key(c).unwrap_or(self.active);
+            }
             (KeyCode::Tab, _) => self.active = next_tab(self.active),
             (KeyCode::BackTab, _) => self.active = prev_tab(self.active),
-            (KeyCode::Up, _) if self.active == TabId::Procs => {
-                self.proc_sel = self.proc_sel.saturating_sub(1);
+            (KeyCode::Up, _) if self.active == TabId::Procs => self.move_proc(-1),
+            (KeyCode::Down, _) if self.active == TabId::Procs => self.move_proc(1),
+            (KeyCode::PageUp, _) if self.active == TabId::Procs => self.move_proc(-10),
+            (KeyCode::PageDown, _) if self.active == TabId::Procs => self.move_proc(10),
+            (KeyCode::Enter, _) if self.active == TabId::Procs => {
+                // Opens a program into its processes; on a process, its details.
+                match self.proc_key.clone() {
+                    Some(crate::tabs::procs::RowKey::Program(name)) => {
+                        if !self.proc_open.remove(&name) {
+                            self.proc_open.insert(name);
+                        }
+                    }
+                    Some(_) => self.proc_show_detail = !self.proc_show_detail,
+                    // Nothing chosen yet: the first row is.
+                    None => {
+                        self.move_proc(0);
+                        return self.proc_key.is_some() && self.handle_key(k);
+                    }
+                }
             }
-            (KeyCode::Down, _) if self.active == TabId::Procs => {
-                // Clamp against the *filtered* list — netwatch issue #26
-                // taught us not to let selection land on rows the user
-                // can't see.
-                let max = self
-                    .snap
-                    .as_ref()
-                    .map(|s| {
-                        crate::tabs::procs::filtered_sorted(
-                            &s.procs,
-                            self.proc_sort,
-                            self.filter_active.as_deref(),
-                        )
-                        .len()
-                        .saturating_sub(1)
-                    })
-                    .unwrap_or(0);
-                self.proc_sel = (self.proc_sel + 1).min(max);
+            (KeyCode::Char('G'), _) if self.active == TabId::Procs => {
+                self.proc_grouped = !self.proc_grouped;
+                self.proc_sel = 0;
+                self.proc_key = None;
+            }
+            (KeyCode::Enter, _) if self.active == TabId::Timeline => {
+                self.active = TabId::Procs;
+                self.proc_sel = 0;
+                self.proc_key = None;
+            }
+            (KeyCode::Up, _) if self.active == TabId::Insights => {
+                self.insight_sel = self.insight_sel.saturating_sub(1);
+            }
+            (KeyCode::Down, _) if self.active == TabId::Insights => {
+                let last = tabs::insights::targets(self).len().saturating_sub(1);
+                self.insight_sel = (self.insight_sel + 1).min(last);
+            }
+            (KeyCode::Enter, _) if self.active == TabId::Insights => {
+                let targets = tabs::insights::targets(self);
+                let last = targets.len().saturating_sub(1);
+                if let Some(t) = targets.get(self.insight_sel.min(last)).copied() {
+                    match t.tick.map(|tick| self.history.back_to(tick)) {
+                        Some(None) => self.flash("that moment is older than the kept history"),
+                        Some(Some(back)) => {
+                            self.look_at(back);
+                            self.active = t.tab;
+                        }
+                        None => self.active = t.tab,
+                    }
+                }
+            }
+            (KeyCode::Char('a'), _) if self.active == TabId::Services => {
+                self.services_all = !self.services_all;
+                self.service_sel = 0;
             }
             (KeyCode::Char('s'), _) if self.active == TabId::Procs => {
                 self.proc_sort = self.proc_sort.next();
                 self.proc_sel = 0;
+                self.proc_key = None;
             }
             (KeyCode::Char('/') | KeyCode::Char('f'), _) if self.active.supports_filter() => {
                 // Enter filter input mode. Pre-fill with the current
@@ -1079,16 +1451,11 @@ impl App {
                 // selection past the last visible row is invisible and
                 // scrolls the detail pane onto a service the user can't see.
                 let max = self
-                    .snap
-                    .as_ref()
+                    .displayed_snap()
                     .map(|s| {
-                        crate::tabs::services::filtered_sorted(
-                            &s.services,
-                            self.service_sort,
-                            self.filter_active.as_deref(),
-                        )
-                        .len()
-                        .saturating_sub(1)
+                        crate::tabs::services::shown(self, s)
+                            .len()
+                            .saturating_sub(1)
                     })
                     .unwrap_or(0);
                 self.service_sel = (self.service_sel + 1).min(max);
@@ -1097,20 +1464,7 @@ impl App {
                 self.service_sort = self.service_sort.next();
                 self.service_sel = 0;
             }
-            // Scrub controls: active on every tab, but most useful on Timeline.
-            (KeyCode::Left, _) => {
-                let max = self.history.session.len().saturating_sub(1);
-                self.scrub_offset = (self.scrub_offset + 1).min(max);
-            }
-            (KeyCode::Right, _) => {
-                self.scrub_offset = self.scrub_offset.saturating_sub(1);
-            }
-            (KeyCode::Home, _) => {
-                self.scrub_offset = self.history.session.len().saturating_sub(1);
-            }
-            (KeyCode::End, _) => {
-                self.scrub_offset = 0;
-            }
+            (code, _) if self.handle_moment_key(code) => {}
             _ => {}
         }
         false
@@ -1134,10 +1488,10 @@ impl App {
                     match settings::apply_edit(&mut self.user_config, self.settings_cursor, &buf) {
                         Ok(()) => {
                             self.settings_editing = false;
-                            self.settings_status = Some("applied (press S to save to disk)".into());
+                            self.settings_status = None;
                         }
                         Err(msg) => {
-                            self.settings_status = Some(msg);
+                            self.settings_status = Some(Err(msg));
                             // Keep editing so user can retry.
                             self.settings_edit_buf = buf;
                         }
@@ -1146,8 +1500,11 @@ impl App {
                 KeyCode::Backspace => {
                     self.settings_edit_buf.pop();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char('c') if k.modifiers == KeyModifiers::CONTROL => return true,
+                // Every value that is typed is a number, of four digits at most.
+                KeyCode::Char(c) if c.is_ascii_digit() && self.settings_edit_buf.len() < 4 => {
                     self.settings_edit_buf.push(c);
+                    self.settings_status = None;
                 }
                 _ => {}
             }
@@ -1169,30 +1526,29 @@ impl App {
             }
             (KeyCode::Left, _) => {
                 settings::cycle_prev(&mut self.user_config, self.settings_cursor);
+                self.settings_status = None;
                 self.apply_runtime_from_config();
             }
-            (KeyCode::Right, _) => {
-                settings::cycle_next(&mut self.user_config, self.settings_cursor);
-                self.apply_runtime_from_config();
-            }
-            (KeyCode::Enter, _) => {
-                // Enter is only meaningful for non-enum (text) rows.
+            (KeyCode::Enter, _) if !settings::is_enum_row(self.settings_cursor) => {
                 self.settings_edit_buf =
                     settings::edit_value(&self.user_config, self.settings_cursor);
                 self.settings_editing = true;
                 self.settings_status = None;
             }
-            (KeyCode::Char('s' | 'S'), _) => match self.user_config.save() {
-                Ok(()) => {
-                    self.settings_status = Some(format!(
-                        "saved to {}",
-                        crate::config::SyswatchConfig::path()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "config dir".into())
-                    ));
-                }
-                Err(e) => self.settings_status = Some(format!("save failed: {}", e)),
-            },
+            (KeyCode::Right | KeyCode::Enter, _) => {
+                settings::cycle_next(&mut self.user_config, self.settings_cursor);
+                self.settings_status = None;
+                self.apply_runtime_from_config();
+            }
+            (KeyCode::Char('s' | 'S'), _) => {
+                self.settings_status = Some(match self.user_config.save() {
+                    Ok(()) => {
+                        self.saved_config = self.user_config.clone();
+                        Ok("Saved.".into())
+                    }
+                    Err(e) => Err(format!("Not saved: {e}")),
+                });
+            }
             _ => {}
         }
         false
@@ -1204,8 +1560,8 @@ impl App {
     fn apply_runtime_from_config(&mut self) {
         crate::ui::theme::set_by_name(&self.user_config.theme);
         self.graph_style = match self.user_config.graph_style.to_lowercase().as_str() {
-            "dots" => GraphStyle::Dots,
-            _ => GraphStyle::Bars,
+            "bars" => GraphStyle::Bars,
+            _ => GraphStyle::Dots,
         };
         // `graph_fade` deliberately has no cached runtime copy on `App` —
         // `App::graph_opts()` reads it from `user_config` live each render
@@ -1272,6 +1628,7 @@ pub fn run(opts: Options) -> Result<()> {
     // standing preference, and `--lite` / `--dense` override it for one run.
     let configured = opts.config.view.clone();
     let mut app = App::new(start, opts.config);
+    app.saved_config = opts.saved_config;
     app.view_mode = match configured.as_str() {
         "lite" => ViewMode::Lite,
         "dense" => ViewMode::Dense,
@@ -1295,14 +1652,14 @@ pub fn run(opts: Options) -> Result<()> {
     if let Some(source) = opts.replay {
         app.replay_mode = true;
         // Resize the History rings if needed so the entire recording
-        // fits — default cap is 120 ticks; sessions longer than that
+        // fits: sessions longer than the live history
         // would otherwise lose the head on push.
-        let needed = source.total.max(120);
+        let needed = source.total.max(SESSION_CAP);
         app.history = History::new(needed);
         match crate::recording::RecordingReader::open(&source.path) {
             Ok(reader) => {
                 for s in reader {
-                    app.history.push(&s);
+                    app.history.ingest(&s);
                 }
             }
             Err(e) => {
@@ -1317,10 +1674,6 @@ pub fn run(opts: Options) -> Result<()> {
         // forward through the recording.
         app.scrub_offset = app.history.session.len().saturating_sub(1);
         app.snap = app.history.session.nth_back(0).cloned();
-        app.insights = match app.history.session.nth_back(0) {
-            Some(last) => insights::compute(&app.history, last),
-            None => Vec::new(),
-        };
     }
 
     // Skip collector setup in replay mode — IOReport / system_profiler
@@ -1366,6 +1719,7 @@ pub fn run(opts: Options) -> Result<()> {
     // `try_recv` and a few atomic loads and stores, not a frame.
     const POLL_SLICE: Duration = Duration::from_millis(50);
     let mut needs_draw = true;
+    let mut mouse_on = false;
 
     let res = loop {
         if tty::stop_requested() {
@@ -1382,15 +1736,6 @@ pub fn run(opts: Options) -> Result<()> {
             c.set_paused(app.paused);
 
             for s in c.drain() {
-                app.history.push(&s);
-                app.insights = insights::compute(&app.history, &s);
-
-                // Advance Lite's threshold debounce once per *sample*.
-                // Doing this at render time would tie the alert window
-                // to the frame rate instead of the collection interval.
-                let swap_rate = crate::ui::lite::swap_rate(&app.history, app.user_config.tick_ms);
-                app.lite.alerts.update(&s, swap_rate);
-
                 // Append to active recording (best-effort — we
                 // don't want one bad write to brick the live UI).
                 if let Some(rec) = app.recorder.as_mut() {
@@ -1403,7 +1748,7 @@ pub fn run(opts: Options) -> Result<()> {
                     }
                 }
 
-                app.snap = Some(s);
+                app.ingest(s);
                 needs_draw = true;
             }
 
@@ -1422,6 +1767,14 @@ pub fn run(opts: Options) -> Result<()> {
             if Instant::now() >= expires {
                 app.footer_flash = None;
                 needs_draw = true;
+            }
+        }
+
+        // Follows the settings popup while it is open.
+        if app.user_config.mouse != mouse_on {
+            mouse_on = app.user_config.mouse;
+            if let Err(e) = tty::set_mouse(mouse_on) {
+                break Err(e.into());
             }
         }
 
@@ -1446,6 +1799,7 @@ pub fn run(opts: Options) -> Result<()> {
                 }
                 needs_draw = true;
             }
+            Ok(Ok(Event::Mouse(m))) => needs_draw |= app.handle_mouse(m),
             Ok(Ok(Event::Resize(_, _))) => needs_draw = true,
             Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Err(e)) => break Err(e.into()),
@@ -1480,6 +1834,7 @@ pub fn run(opts: Options) -> Result<()> {
 }
 
 fn draw(f: &mut ratatui::Frame, app: &App, snap: &Snapshot) {
+    app.hits.clear();
     let area = f.area();
     if area.width < 20 || area.height < 6 {
         return;
@@ -1500,7 +1855,7 @@ fn draw(f: &mut ratatui::Frame, app: &App, snap: &Snapshot) {
             crate::ui::settings::render(f, app, area);
         }
         if app.help_active {
-            crate::ui::help::render(f, area);
+            crate::ui::help::render(f, area, &app.help_scroll);
         }
         return;
     }
@@ -1508,46 +1863,21 @@ fn draw(f: &mut ratatui::Frame, app: &App, snap: &Snapshot) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // header
-            Constraint::Length(2), // tab bar (label + underline)
+            Constraint::Length(1), // tab bar
+            Constraint::Length(1), // status
             Constraint::Min(0),    // body
-            Constraint::Length(2), // footer (separator + hotkeys)
+            Constraint::Length(1), // keys
         ])
         .split(area);
 
-    chrome::draw_header(
-        f,
-        chunks[0],
-        snap,
-        app.live_state(),
-        app.recorder.is_some(),
-        app.user_config.tick_ms,
-    );
-    let active_insights = app
-        .insights
-        .iter()
-        .filter(|i| i.severity != insights::Severity::Info)
-        .count();
-    chrome::draw_tab_bar(f, chunks[1], app.active, active_insights);
-    let body = Rect {
-        x: chunks[2].x,
-        y: chunks[2].y,
-        width: chunks[2].width,
-        height: chunks[2].height,
-    };
-    tabs::draw(f, body, app, snap);
-    // Drain expired footer flashes before drawing.
-    let flash = app
-        .footer_flash
-        .as_ref()
-        .filter(|(_, expires)| Instant::now() < *expires)
-        .map(|(msg, _)| msg.as_str());
-    chrome::draw_footer(
-        f,
-        chunks[3],
-        app.graph_style,
-        flash,
-        app.active.supports_filter(),
-    );
+    chrome::draw_header(f, chunks[0], app, snap);
+    if app.scrub_offset > 0 {
+        app.hits.add(chunks[0], Hit::Newest);
+    }
+    chrome::draw_tab_bar(f, chunks[1], app);
+    chrome::draw_status(f, chunks[2], app, snap);
+    tabs::draw(f, chunks[3], app, snap);
+    chrome::draw_footer(f, chunks[4], app, app.flash_text());
 
     // Modal popups paint over the dashboard. Help wins ties since it's
     // a hard requirement to read the docs even with settings open
@@ -1557,7 +1887,7 @@ fn draw(f: &mut ratatui::Frame, app: &App, snap: &Snapshot) {
         crate::ui::settings::render(f, app, area);
     }
     if app.help_active {
-        crate::ui::help::render(f, area);
+        crate::ui::help::render(f, area, &app.help_scroll);
     }
 }
 
@@ -1576,7 +1906,7 @@ mod tests {
 
     fn snap_with(procs: Vec<ProcTick>) -> Snapshot {
         Snapshot {
-            procs,
+            procs: procs.into(),
             ..Default::default()
         }
     }
@@ -1626,46 +1956,154 @@ mod tests {
         assert!(!h.proc_cpu_ewma.contains_key(&2));
     }
 
-    // ── per-pid CPU history sparkline (issue #10) ───────────────────────
+    // ── per-process series over the session ──────────────────────────────
 
-    #[test]
-    fn cpu_history_records_normalized_samples() {
-        let mut h = History::new(10);
-        h.push(&snap_with(vec![proc(1, 50.0)]));
-        h.push(&snap_with(vec![proc(1, 100.0)]));
-        let ring = h.proc_cpu_history.get(&1).expect("history for pid 1");
-        // cpu_pct/100, oldest→newest.
-        assert_eq!(ring.to_vec(), vec![0.5, 1.0]);
+    fn cpu_series(h: &History, width: usize, back: usize) -> QuickMap<u32, Vec<f32>> {
+        let win = Window::new(h.session.len(), width, back, 1);
+        h.proc_series(&win, |p| Some(p.pid), |p| p.cpu_pct)
     }
 
     #[test]
-    fn cpu_history_clamps_above_100pct() {
-        // Multi-core aggregate cpu_pct can exceed 100; sparkline samples
-        // are clamped into 0..1 so the glyph mapping stays in range.
+    fn an_ended_process_keeps_its_history() {
         let mut h = History::new(10);
-        h.push(&snap_with(vec![proc(1, 350.0)]));
-        assert_eq!(h.proc_cpu_history.get(&1).unwrap().to_vec(), vec![1.0]);
+        h.push(&snap_with(vec![proc(1, 10.0), proc(2, 40.0)]));
+        h.push(&snap_with(vec![proc(1, 20.0)]));
+        let series = cpu_series(&h, 8, 0);
+        assert_eq!(series[&1], vec![10.0, 20.0]);
+        assert_eq!(series[&2][0], 40.0);
+        assert!(series[&2][1].is_nan());
     }
 
     #[test]
-    fn cpu_history_is_bounded_to_spark_len() {
+    fn processes_sharing_a_key_are_added_up() {
         let mut h = History::new(10);
-        for _ in 0..(PROC_CPU_SPARK_LEN + 5) {
-            h.push(&snap_with(vec![proc(1, 10.0)]));
+        h.push(&snap_with(vec![proc(1, 10.0), proc(2, 40.0)]));
+        let win = Window::new(1, 4, 0, 1);
+        let all = h.proc_series(&win, |_| Some("all"), |p| p.cpu_pct);
+        assert_eq!(all["all"], vec![50.0]);
+    }
+
+    // ── the moment on screen ─────────────────────────────────────────────
+
+    fn at(secs: u64) -> Snapshot {
+        Snapshot {
+            t: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            ..Default::default()
         }
-        assert_eq!(
-            h.proc_cpu_history.get(&1).unwrap().len(),
-            PROC_CPU_SPARK_LEN
-        );
+    }
+
+    fn app_with(ticks: u64) -> App {
+        let mut app = App::new(TabId::Overview, SyswatchConfig::default());
+        for i in 0..ticks {
+            app.ingest(at(i));
+        }
+        app
+    }
+
+    fn shown(app: &App) -> u64 {
+        let t = app.displayed_snap().expect("a snapshot").t;
+        t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
     }
 
     #[test]
-    fn cpu_history_prunes_dead_pids() {
-        let mut h = History::new(10);
-        h.push(&snap_with(vec![proc(1, 10.0), proc(2, 10.0)]));
-        h.push(&snap_with(vec![proc(1, 10.0)]));
-        assert!(h.proc_cpu_history.contains_key(&1));
-        assert!(!h.proc_cpu_history.contains_key(&2));
+    fn looking_back_holds_one_moment_while_samples_arrive() {
+        let mut app = app_with(50);
+        app.look_at(20);
+        assert_eq!(shown(&app), 29);
+        for i in 50..80 {
+            app.ingest(at(i));
+            assert_eq!(shown(&app), 29);
+        }
+        assert_eq!(app.scrub_offset, 50);
+    }
+
+    #[test]
+    fn a_held_moment_outlives_the_normal_session_depth_and_is_then_given_up() {
+        let mut app = app_with(SESSION_CAP as u64);
+        app.look_at(usize::MAX);
+        let mut t = SESSION_CAP as u64;
+        while !app.pin_lost {
+            assert_eq!(shown(&app), 0);
+            app.ingest(at(t));
+            t += 1;
+            assert!(t < 10_000, "the session must stay bounded");
+        }
+        assert_eq!(app.history.session.len(), PINNED_SESSION_CAP);
+        assert_eq!(app.history.findings.len(), PINNED_SESSION_CAP);
+        assert_eq!(app.scrub_offset, PINNED_SESSION_CAP - 1);
+        // Back to live hands the memory back.
+        app.look_at(0);
+        assert_eq!(app.history.session.len(), SESSION_CAP);
+        assert_eq!(app.history.findings.len(), SESSION_CAP);
+    }
+
+    #[test]
+    fn a_short_session_is_not_shortened_by_looking_back() {
+        let mut app = app_with(5);
+        app.look_at(4);
+        app.ingest(at(5));
+        assert_eq!(app.history.session.cap(), SESSION_CAP);
+    }
+
+    #[test]
+    fn every_series_is_in_step_with_the_displayed_snapshot() {
+        let mut app = App::new(TabId::Overview, SyswatchConfig::default());
+        for i in 0..200u64 {
+            let mut s = at(i);
+            s.cpu.usage_pct = (i % 100) as f32;
+            app.ingest(s);
+        }
+        app.look_at(37);
+        let snap = app.displayed_snap().unwrap();
+        assert_eq!(app.history.cpu.nth_back(37), Some(&snap.cpu.usage_pct));
+        assert_eq!(app.history.times.nth_back(37), Some(&snap.t));
+        let win = app.window(app.history.cpu.len(), 60);
+        let cpu = app.history.cpu.to_vec();
+        assert_eq!(cpu[win.cursor.unwrap().sample], snap.cpu.usage_pct);
+    }
+
+    #[test]
+    fn brackets_jump_between_incidents_in_every_view() {
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let mut app = App::new(TabId::Overview, SyswatchConfig::default());
+            app.view_mode = view;
+            for i in 0..60u64 {
+                let mut s = at(i);
+                if (10..15).contains(&i) || (30..35).contains(&i) {
+                    // Load far above the core count is raised at once.
+                    s.cpu.per_core = vec![0.0; 2];
+                    s.cpu.load_1 = 20.0;
+                }
+                app.ingest(s);
+            }
+            assert_eq!(app.history.incidents.len(), 2);
+            press(&mut app, '[');
+            assert_eq!(shown(&app), 30);
+            press(&mut app, '[');
+            assert_eq!(shown(&app), 10);
+            press(&mut app, '[');
+            assert_eq!(shown(&app), 10, "nothing earlier");
+            press(&mut app, ']');
+            assert_eq!(shown(&app), 30);
+            press(&mut app, ']');
+            assert_eq!(app.scrub_offset, 0, "past the last one is live");
+        }
+    }
+
+    #[test]
+    fn findings_belong_to_the_displayed_moment() {
+        let mut app = App::new(TabId::Overview, SyswatchConfig::default());
+        for i in 0..20u64 {
+            let mut s = at(i);
+            if i == 10 {
+                s.cpu.per_core = vec![0.0; 2];
+                s.cpu.load_1 = 20.0;
+            }
+            app.ingest(s);
+        }
+        assert!(app.displayed_findings().is_empty());
+        app.look_at(9);
+        assert_eq!(app.displayed_findings().len(), 1);
     }
 
     #[test]
@@ -1734,7 +2172,7 @@ mod tests {
             }],
             ..Default::default()
         });
-        // Tick 2: total but no used → skipped (no fake sample).
+        // Tick 2: total but no used → a gap, not a made-up sample.
         h.push(&Snapshot {
             gpus: vec![GpuTick {
                 name: "gpu0".into(),
@@ -1744,10 +2182,10 @@ mod tests {
             }],
             ..Default::default()
         });
-        assert_eq!(
-            h.gpu_vram_by_name.get("gpu0").map(|r| r.to_vec()),
-            Some(vec![0.25])
-        );
+        let kept = h.gpu_vram_by_name["gpu0"].to_vec();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0], 0.25);
+        assert!(kept[1].is_nan());
     }
 
     #[test]
@@ -1795,7 +2233,7 @@ mod tests {
                 util_pct: Some(util),
                 ..Default::default()
             }],
-            procs: vec![proc(1, 50.0)],
+            procs: vec![proc(1, 50.0)].into(),
             ..Default::default()
         };
 
@@ -1849,7 +2287,7 @@ mod tests {
                     ..Default::default()
                 },
                 gpus: gpus.clone(),
-                procs: vec![proc(1, 50.0)],
+                procs: vec![proc(1, 50.0)].into(),
                 ..Default::default()
             };
             let mut app = App::new(TabId::Overview, SyswatchConfig::default());
@@ -1945,7 +2383,8 @@ mod tests {
                     cpu_pct: 0.0,
                     ..Default::default()
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -2076,7 +2515,8 @@ mod tests {
                     ..Default::default()
                 },
                 proc(3, 0.0),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 
@@ -2255,7 +2695,12 @@ mod tests {
         app.view_mode = ViewMode::Lite;
         app.last_area = Rect::new(0, 0, 80, 24);
         app.snap = Some(snap_with(
-            (0..8).map(|i| proc(i, 10.0 - i as f32)).collect(),
+            (0..8)
+                .map(|i| ProcTick {
+                    name: format!("p{i}"),
+                    ..proc(i, 10.0 - i as f32)
+                })
+                .collect(),
         ));
 
         for _ in 0..3 {
@@ -2320,11 +2765,8 @@ mod tests {
         for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(400));
             last = c.sample();
-            app.history.push(&last);
-            let sr = crate::ui::lite::swap_rate(&app.history, 400);
-            app.lite.alerts.update(&last, sr);
+            app.ingest(last.clone());
         }
-        app.snap = Some(last.clone());
 
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| draw(f, &app, &last)).unwrap();
@@ -2547,5 +2989,244 @@ mod tests {
         assert!(app.filter_input);
         press(&mut app, 'f');
         assert_eq!(app.filter_buf, "f");
+    }
+
+    // ── mouse ───────────────────────────────────────────────────────────
+
+    /// Thirty ticks of five processes, drawn once so there is something to
+    /// click.
+    fn clickable(tab: TabId) -> App {
+        let mut app = App::new(tab, SyswatchConfig::default());
+        for i in 0..30u64 {
+            let mut s = snap_with(
+                (1..=5)
+                    .map(|n| ProcTick {
+                        name: format!("p{n}"),
+                        ..proc(n, 60.0 - n as f32)
+                    })
+                    .collect(),
+            );
+            s.t = std::time::UNIX_EPOCH + Duration::from_secs(1000 + i);
+            s.cpu.per_core = vec![50.0; 4];
+            app.ingest(s);
+        }
+        show(&app);
+        app
+    }
+
+    fn show(app: &App) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 40)).unwrap();
+        let snap = app.displayed_snap().unwrap();
+        term.draw(|f| draw(f, app, snap)).unwrap();
+        let buf = term.backend().buffer();
+        (0..40)
+            .map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) -> bool {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Click the cell where `text` is drawn.
+    fn click(app: &mut App, text: &str) {
+        let screen = show(app);
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(text))
+            .unwrap_or_else(|| panic!("no {text:?} in\n{screen}"));
+        let col = line[..line.find(text).unwrap()].chars().count();
+        let left = MouseEventKind::Down(MouseButton::Left);
+        mouse(app, left, col as u16, row as u16);
+    }
+
+    #[test]
+    fn tab_keys_run_in_order_without_a_gap() {
+        let keys: String = ALL_TABS.iter().map(|t| t.glyph()).collect();
+        assert_eq!(keys, "1234567890-");
+        let mut app = clickable(TabId::Overview);
+        for &tab in ALL_TABS {
+            let key = tab.glyph().chars().next().unwrap();
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.active, tab);
+            assert_eq!(TabId::from_str_loose(tab.glyph()), Some(tab));
+        }
+    }
+
+    #[test]
+    fn overview_titles_carry_the_keys_of_the_tabs_they_open() {
+        for (title, tab) in [
+            ("2 cpu", TabId::Cpu),
+            ("3 memory", TabId::Memory),
+            ("4 disk", TabId::Disks),
+            ("5 programs", TabId::Procs),
+            ("9 net", TabId::Net),
+            ("- findings", TabId::Insights),
+        ] {
+            assert!(title.starts_with(tab.glyph()), "{title}");
+            let mut app = clickable(TabId::Overview);
+            click(&mut app, title);
+            assert_eq!(app.active, tab, "{title}");
+        }
+    }
+
+    #[test]
+    fn every_tab_label_opens_its_tab() {
+        let mut app = clickable(TabId::Overview);
+        for &tab in ALL_TABS.iter().rev() {
+            click(&mut app, &format!("{} {}", tab.glyph(), tab.title()));
+            assert_eq!(app.active, tab);
+        }
+    }
+
+    #[test]
+    fn a_click_selects_a_process_and_a_second_one_opens_it() {
+        let mut app = clickable(TabId::Procs);
+        click(&mut app, "p3 ");
+        assert_eq!(app.proc_sel, 2);
+        assert!(app.proc_show_detail);
+        assert!(app.proc_open.is_empty());
+        click(&mut app, "p3 ");
+        assert_eq!(app.proc_sel, 2);
+        assert!(!app.proc_show_detail || !app.proc_open.is_empty());
+        mouse(&mut app, MouseEventKind::ScrollUp, 5, 20);
+        assert_eq!(app.proc_sel, 0);
+    }
+
+    #[test]
+    fn a_click_on_a_graph_shows_that_moment() {
+        for tab in [TabId::Cpu, TabId::Memory, TabId::Net, TabId::Timeline] {
+            let mut app = clickable(tab);
+            let (area, _) = *app
+                .hits
+                .all()
+                .iter()
+                .find(|(_, h)| matches!(h, Hit::Graph(_)))
+                .unwrap_or_else(|| panic!("no graph on {tab:?}"));
+            let left = MouseEventKind::Down(MouseButton::Left);
+            // The newest sample is in the last column.
+            mouse(&mut app, left, area.right() - 8, area.y);
+            assert_eq!(app.scrub_offset, 14, "{tab:?}");
+            // Where nothing has been recorded there is nothing to show.
+            mouse(&mut app, left, area.x, area.y);
+            assert_eq!(app.scrub_offset, 14, "{tab:?}");
+            click(&mut app, "End back to newest");
+            assert_eq!(app.scrub_offset, 0, "{tab:?}");
+        }
+    }
+
+    /// The scalar series outlast the snapshots, so the graph a click lands on
+    /// can be longer than the session.
+    #[test]
+    fn a_click_is_read_against_the_graph_it_landed_on() {
+        let mut app = App::new(TabId::Cpu, SyswatchConfig::default());
+        for i in 0..(SESSION_CAP as u64 + 100) {
+            app.ingest(at(i));
+        }
+        show(&app);
+        let hits = app.hits.all();
+        let (area, _) = hits
+            .iter()
+            .find(|(_, h)| matches!(h, Hit::Graph(_)))
+            .unwrap();
+        let left = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, left, area.right() - 11, area.y);
+        assert_eq!(app.scrub_offset, 20);
+    }
+
+    #[test]
+    fn a_click_selects_a_setting_and_a_second_one_changes_it() {
+        let mut app = clickable(TabId::Overview);
+        app.open_settings();
+        click(&mut app, "Graph fade");
+        assert_eq!(app.settings_cursor, crate::ui::settings::cursor::GRAPH_FADE);
+        assert!(!app.user_config.graph_fade);
+        click(&mut app, "Graph fade");
+        assert!(app.user_config.graph_fade);
+        // The tab bar is still on screen, and out of reach.
+        click(&mut app, "2 CPU");
+        assert_eq!(app.active, TabId::Overview);
+    }
+
+    #[test]
+    fn enter_changes_a_choice_and_edits_a_number() {
+        let mut app = clickable(TabId::Overview);
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::from(code));
+        };
+        app.open_settings();
+        app.settings_cursor = crate::ui::settings::cursor::MOUSE;
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.user_config.mouse && !app.settings_editing);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.settings_editing);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for c in "x9".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.settings_status, Some(Err(_))));
+        for c in "00".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.user_config.tick_ms, 900);
+        assert!(!app.settings_editing);
+    }
+
+    #[test]
+    fn a_click_puts_the_help_away_and_does_not_reach_behind_it() {
+        let mut app = clickable(TabId::Overview);
+        app.help_active = true;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 20, 1);
+        assert!(!app.help_active);
+        assert_eq!(app.active, TabId::Overview);
+    }
+
+    #[test]
+    fn the_help_scrolls_to_its_last_line_and_back() {
+        let mut app = clickable(TabId::Overview);
+        let snap = app.snap.clone().unwrap();
+        let shown = |app: &App| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            term.draw(|f| draw(f, app, &snap)).unwrap();
+            let buf = term.backend().buffer().clone();
+            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        app.help_active = true;
+        assert!(shown(&app).contains("Switch tab"));
+        assert!(!shown(&app).contains("Settings popup"));
+        app.handle_key(KeyEvent::from(KeyCode::End));
+        assert!(shown(&app).contains("Settings popup"));
+        // One step up from the end is felt at once.
+        let end = app.help_scroll.get();
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+        shown(&app);
+        assert_eq!(app.help_scroll.get(), end - 1);
+        // It opens at the top the next time.
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.help_active = true;
+        assert!(shown(&app).contains("Switch tab"));
+    }
+
+    #[test]
+    fn a_click_ends_typing_a_filter_and_keeps_it() {
+        let mut app = clickable(TabId::Procs);
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        click(&mut app, "2 CPU");
+        assert_eq!(app.active, TabId::Cpu);
+        assert!(!app.filter_input);
+        assert_eq!(app.filter_active.as_deref(), Some("p"));
     }
 }

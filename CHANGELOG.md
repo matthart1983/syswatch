@@ -15,6 +15,8 @@ brackets are issues and pull requests.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-25
+
 ### Added
 
 - A vertical marker on every history graph shows the sample you are looking

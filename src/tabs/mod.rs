@@ -4,9 +4,9 @@ use crate::app::{App, Snapshot, TabId};
 
 mod cpu;
 mod disks;
-mod fs;
 mod gpu;
-mod insights;
+mod incidents;
+pub mod insights;
 mod memory;
 mod net;
 mod overview;
@@ -22,7 +22,6 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
         TabId::Memory => memory::draw(f, area, app, snap),
         TabId::Net => net::draw(f, area, app, snap),
         TabId::Disks => disks::draw(f, area, app, snap),
-        TabId::Fs => fs::draw(f, area, app, snap),
         TabId::Procs => procs::draw(f, area, app, snap),
         TabId::Gpu => gpu::draw(f, area, app, snap),
         TabId::Power => power::draw(f, area, app, snap),

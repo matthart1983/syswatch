@@ -1,8 +1,11 @@
 pub mod chrome;
 pub mod dense;
 pub mod graph;
+pub mod headline;
 pub mod help;
+pub mod kit;
 pub mod lite;
+pub mod mouse;
 pub mod palette;
 pub mod settings;
 pub mod theme;

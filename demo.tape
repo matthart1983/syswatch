@@ -1,93 +1,90 @@
+# SysWatch — the full tabbed view.
+#
+# Story: something kept the machine busy a moment ago. Tour the tabs, jump
+# back to when it started, and see every tab show that moment.
+#
+#   - HOME is redirected to a scratch tree (see scripts/demo-lite-env.sh, whose
+#     config suits this view too), so the recording neither depends on the
+#     operator's config nor changes it.
+#   - The burst is real load: fourteen `yes` for eight seconds, enough to pass
+#     half of a 24-core machine and open an incident. More cores need more.
+#   - The first half minute is hidden, so the graphs have a history to show.
+#
+# Record with:  vhs demo.tape
+# Needs: ./target/release/syswatch, vhs, curl, scripts/demo-lite-env.sh.
+
 Output demo.gif
-
-# NOTE: this demo is recorded with the btop-style fade rendering enabled.
-# There's no CLI flag for it, so set `graph_fade = true` in
-# ~/.config/syswatch/config.toml before regenerating, or the charts/tables
-# render solid instead of faded.
-
-Require syswatch
 
 Set Shell "bash"
 Set FontSize 14
-Set Width 1200
-Set Height 700
+# 130x44 on Linux; other fonts give other sizes, see demo-dense.tape.
+Set Width 1222
+Set Height 870
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 30ms
 Set Framerate 18
 Set Padding 10
 
-# Background load so the new readouts move on camera: `yes` for the CPU
-# bars + the ~W energy attribution, and a rate-limited download so the
-# measured per-process NET columns (nettop) have a process to catch.
-# Start them first so there's already history by the time the tour
-# reaches those tabs. All hidden.
 Hide
-Type "yes > /dev/null & yes > /dev/null & yes > /dev/null &"
+Type "export PATH=$PWD/target/release:$PATH"
 Enter
-Type "curl -s -m 90 --limit-rate 3M http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz -o /dev/null &"
+Type "export HOME=$(./scripts/demo-lite-env.sh)"
 Enter
-Type "./target/release/syswatch --tick 500"
+Type "yes > /dev/null & yes > /dev/null &"
 Enter
-Sleep 5s
+Type "curl -s -m 120 --limit-rate 3M http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz -o /dev/null &"
+Enter
+Type "(sleep 16; for i in $(seq 14); do timeout 8 yes > /dev/null & done; wait) &"
+Enter
+Type "clear; syswatch --tick 250"
+Enter
+Sleep 32s
 Show
 
-# [1] Overview — KPI strip, per-core grid, top procs (%MEM), live insights.
+# [1] Overview — live, the burst just over.
 Sleep 5s
 
-# [2] CPU — aggregate sparkline + per-core bars (busy now). On Linux the
-# counters include the PSI stall line.
+# [2] CPU — the whole and each core, on one time axis.
 Type "2"
-Sleep 3s
+Sleep 4s
 
-# [3] Memory — NEW in v0.7.2: honest per-process breakdown. Footprint
-# (Activity Monitor's number) on macOS, PSS/private/swap on Linux,
-# lifetime PEAK on both — RSS demoted to the supporting column it is.
+# [3] Memory — what holds it, by program.
 Type "3"
-Sleep 6s
-
-# [6] Procs — %MEM utilisation, R/s + W/s split, measured NET columns
-# (estimates get a ~ marker). Sort by the new mem key, then walk the
-# selection to show the drill-in: threads, peak memory, ~W draw.
-Type "6"
-Sleep 3s
-Type "s"
-Sleep 3s
-Down@250ms 4
-Sleep 3s
-
-# [7] GPU — per-device utilization + VRAM time-series, renderer/tiler
-# split on Apple Silicon.
-Type "7"
 Sleep 4s
 
-# [8] Power — NEW in v0.7.2: top energy consumers, measured CPU-rail
-# watts attributed by CPU share (~ marks the estimate).
-Type "8"
-Sleep 6s
-
-# [-] Timeline — stacked activity strips + scrubber. Walk back, then return live.
-Type "-"
+# [5] Procs — programs, each with its history. Enter opens one.
+Type "5"
+Sleep 2500ms
+Down@300ms 2
+Sleep 1s
+Enter
 Sleep 3s
-Left@200ms 12
-Sleep 2s
-Right@200ms 12
-Sleep 2s
 
-# [+] Insights — plain-English anomaly cards (now PSI stall, leak
-# detection, energy hogs).
-Type "+"
-Sleep 4s
+# [0] Timeline — `[` jumps to the start of the incident.
+Type "0"
+Sleep 3s
+Type "["
+Sleep 2500ms
+Right@150ms 12
+Sleep 2500ms
 
-# Back to Overview to land the closing frame.
+# The other tabs follow to the same moment.
 Type "1"
 Sleep 4s
+Type "5"
+Sleep 4s
+
+# Back to now: `]` past the last incident. (vhs has no End key.)
+Type@200ms "]]]"
+Sleep 2s
+Type "1"
+Sleep 3s
 
 Type "q"
 Sleep 500ms
 
-# Clean up the background load (hidden).
+# Clean up the background load (hidden): only this shell's own jobs.
 Hide
-Type "pkill -x yes 2>/dev/null; pkill -f 'archive.ubuntu' 2>/dev/null; clear"
+Type "kill $(jobs -p); clear"
 Enter
 Sleep 500ms
-Show

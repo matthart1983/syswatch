@@ -15,7 +15,7 @@ cargo build --release
 
 ```bash
 syswatch --dense               # every subsystem on one screen
-syswatch                       # the twelve-tab tour, default 1Hz tick
+syswatch                       # the eleven-tab tour, default 1Hz tick
 syswatch --lite                # the one-screen Lite view
 syswatch --tick 500            # 2Hz
 syswatch --tab procs           # boot straight into a tab
@@ -26,16 +26,21 @@ syswatch --record --keep 24h   # unattended recording, no TUI (see below)
 ### Keys
 
 ```text
-1 2 3 4 5 6 7 8 9   →  Overview / CPU / Mem / Disks / FS / Procs / GPU / Power / Services
-0 - +               →  Net / Timeline / Insights
+1 2 3 4 5 6 7 8 9   →  Overview / CPU / Memory / Disks / Procs / GPU / Power / Services / Net
+0 -                 →  Timeline / Insights
 Tab / Shift-Tab     →  Cycle tabs
-↑ / ↓               →  Select row (Procs, Services)
+↑ / ↓               →  Select row (Procs, Services, Insights)
+Enter               →  Procs: open a program or process · Timeline: programs at that moment
+G                   →  Procs: one row per program, or one per process
+d                   →  Procs: show or hide the details
+a                   →  Services: all units, or only failed and running
 s                   →  Cycle sort (Procs, Services)
 / or f              →  Filter the table (Procs, Memory, Services)
-← / →               →  Scrub session backward / forward
+← / →               →  One sample back / forward (every view)
+[ / ]               →  Start of the previous / next incident
 Home / End          →  Oldest sample / live
 p                   →  Pause
-g                   →  Graph style (bars / dots)
+g                   →  Graph style (dots, one dot per sample / bars, one character)
 t                   →  Cycle theme (incl. "terminal" — uses your terminal's own palette)
 ,                   →  Settings (tick, theme, graph fade)
 S / R               →  Snapshot to disk / record session
@@ -44,6 +49,16 @@ L                   →  Jump straight to the Lite view
 ?                   →  Help
 q / Ctrl-C          →  Quit
 ```
+
+### Mouse
+
+Click a tab or an Overview box to open it. Click a row to select it, and again
+to open it. Click an incident or any point on a history graph to look at that
+moment, and the top line to go back to the newest. The wheel moves the
+selection in every view; clicks work in the full view only.
+
+While the mouse is on, most terminals need Shift held to select text. Turn it
+off with `mouse = false` in the config or in Settings (`,`).
 
 ### Dense view
 
@@ -66,7 +81,7 @@ download grows up from a shared axis, upload grows down, so traffic symmetry
 becomes a shape — a restore is a cliff above the line, a backup a cliff below
 it. CPU and memory have no opposing direction, so each gets one honest
 full-height graph rather than a manufactured partner. Temperature is a bounded
-scalar, not a flow, so it sits on the vitals row with a green→red meter.
+scalar, not a flow, so it sits on the vitals row beside the headline.
 
 Colour carries magnitude rather than identity: every cell is coloured by its own
 height in the plot, so you see a spike's severity before you read the axis. That
@@ -82,9 +97,9 @@ the network mirror — and `esc` restores the grid. Below 100×37 it falls back 
 three-box compact arrangement rather than cramming.
 
 Every number is measured over the window you can actually see, so a printed peak
-is never one hiding in scrolled-off history. Graphs hold one sample per column
+is never one hiding in scrolled-off history. Graphs hold two samples per column
 and fill from the right in real time, same as Lite: at the 1 Hz default a
-120-column graph shows two minutes and takes two minutes to fill. The axis says
+120-column graph shows four minutes and takes four minutes to fill. The axis says
 what it is actually showing.
 
 That GIF was recorded with `vhs demo-dense.tape` at exactly 130×44 — the size
@@ -103,36 +118,31 @@ memory carries between them the way it already does for Lite.
 ### Lite view
 
 `syswatch --lite`, or `L` at any time. One screen at 80×24 answering one
-question — *why is this machine hot, slow, or loud?* — with six keys and four
-colors. It is not the full tool with tabs hidden; it is a different product for
+question — *why is this machine hot, slow, or loud?* — with a handful of keys. It is not the full tool with tabs hidden; it is a different product for
 someone with one machine, and the deliberate sibling of
 [`netwatch --lite`](https://github.com/matthart1983/netwatch): identical grid
-geometry, column positions, keys and palette, so muscle memory carries between
-them.
+geometry, palette and main keys, so muscle memory carries between them.
 
 <p align="center">
   <img src="../demo-lite.gif" alt="SysWatch Lite: one 80×24 screen with live CPU and memory charts, a vitals line carrying temp, fan, power and disk, and processes sorted by CPU — expanding one in place, then filtering the list live" width="820">
 </p>
 
 ```text
-q  quit     p  pause    /  filter (name or user)
-↵  detail   L  full     ?  help          ↑↓ / j k move   Esc unwind
+q  quit     p  pause    /  filter (name or user)    ← →  look back   [ ]  incident
+↵  detail   L  full     ?  help                     ↑↓ / j k move   Esc unwind
 ```
 
-Recorded with `vhs demo-lite.tape` — braille area plots (`g`) over the faint
+Recorded with `vhs demo-lite.tape` — braille area plots over the faint
 dot grid, with a right-bright / left-dim gradient — at
-`--tick 250` so the charts fill inside a GIF. They hold one sample per column
+`--tick 250` so the charts fill inside a GIF. They hold two samples per column
 and fill from the right in real time, so at the 1 Hz default the 78-column
-chart takes 78 seconds. Nothing is fast-forwarded: the axis label measures the
-history it is actually showing, and the sparkline header reports its own span,
-so both say what the faster tick did.
+chart takes 156 seconds. Nothing is fast-forwarded: the axis label measures the
+history it is actually showing.
 
 CPU gets a three-row chart and memory two — when a machine feels wrong, CPU is
-the answer more often than RAM. A single vitals line carries temp, fan, power
-and disk throughput, each rendering `--` rather than moving when a sensor isn't
-readable. Red appears only when the machine is actually in trouble — thermal
-throttling, swap thrashing, critical memory pressure — on fixed thresholds with
-hysteresis (three samples to fire, five to clear) so it never flaps. Memory
+the answer more often than RAM. One line under them says what is going on, from
+the same rules as the Insights tab, next to temperature, fan and power. The
+table has one row per program. Memory
 pressure comes from the kernel's own verdict where there is one (PSI on Linux,
 `kern.memorystatus_vm_pressure_level` on macOS) rather than being inferred from
 swap, so a Mac doing what Macs normally do doesn't read as an emergency. It follows
@@ -141,9 +151,9 @@ as the rest of syswatch.
 
 ## What's distinctive
 
-**Insights tab.** Heuristic anomaly detection over the rolling session — swap thrash, runaway processes, disk full, memory pressure, high load, zombie parties — surfaced as plain-English cards with a suggested tab. The Overview's bottom strip and the tab bar's `[+]` badge keep them in sight from anywhere.
+**Insights tab.** Heuristic anomaly detection over the rolling session — swap thrash, runaway processes, disk full, memory pressure, high load, zombie parties — surfaced in plain English with the program behind it and the tab to open. A finding that lasts is one incident with a start and a duration. The line under the tabs shows the most important finding in every tab, and the Insights tab also lists what was checked and not raised, such as an io stall on a disk that is idle.
 
-**Live scrubbing, full-session recording.** The Timeline tab's `←/→` rewinds every panel at once over the last 120 samples it keeps live — two minutes at the default 1 Hz tick, less at a faster one. For anything longer, `R` records the whole session to a `.swr` file as it runs; `--replay` scrubs that back afterward with no length limit, and `S` dumps the current snapshot to disk.
+**Look back from anywhere.** `←/→` moves the whole display to an earlier sample, in every tab and in Lite and Dense: numbers, tables, findings and graphs all show that moment, and a vertical marker shows it on every history graph. The moment stays put while new samples arrive, until it is the oldest one kept. `[` and `]` jump between incidents, and the Timeline compares the programs at that moment with those before the incident. History holds 240 samples — four minutes at the default 1 Hz tick, less at a faster one — and up to 480 while you look back. For anything longer, `R` records the whole session to a `.swr` file as it runs; `--replay` scrubs that back afterward with no length limit, and `S` dumps the current snapshot to disk.
 
 For recording without sitting at the terminal, `syswatch --record --keep 24h` runs headless (no TUI) and writes rotating hourly chunk files, pruning anything older than `--keep` (`30m` / `24h` / `7d` — any number plus s/m/h/d) as new ones are written. `--keep` limits age only. To limit disk space as well, add `--max-size` (`500M` / `2G` — a number plus K/M/G/T in powers of 1024, or plain bytes): when the chunks add up to more than that, the oldest are removed first, even ones `--keep` would still retain. The chunk being written is never removed; it is closed early once it reaches half the limit, so the total stays within it. Data is written a block of 60 samples at a time, so a limit under a megabyte or so is too small to hold exactly. There is no size limit unless you set one. Pruning only removes regular files named `chunk-*.swr`; anything else you put in that directory is left alone and doesn't count toward the limit. One recorder runs at a time: a second `--record` exits with a message instead of pruning the first one's chunks. It's a plain foreground process — run it under `nohup`, a terminal multiplexer, or a user-level systemd/launchd unit if you want it to outlive your session; syswatch doesn't install anything or listen on the network on its own. `Ctrl-C`, SIGTERM (what `systemctl stop` sends) and SIGHUP each flush the current chunk and exit cleanly. Under `nohup` SIGHUP stays ignored, so closing the terminal doesn't stop the recording. Recordings from `--record` land in a separate directory from `R`'s interactive ones, so an unattended run and a manual one you're keeping on purpose never collide or get pruned into each other.
 
@@ -173,7 +183,7 @@ syswatch diff session.swr             # first vs last snapshot of one recording
 
 ## Scope
 
-All twelve tabs render real data on macOS and Linux. Cross-platform collection via `sysinfo`; aggregate disk IO routes through [`netwatch-sdk`](https://github.com/matthart1983/netwatch-sdk) so SysWatch and the NetWatch agent share a single source of truth. Recording/Replay (`R` / `--replay`), unattended recording (`--record` / `--keep`), non-interactive reports (`snapshot` / `insights` / `diff` / `why`), Settings (`,`), Help (`?`), table filter (`/` or `f`, on Procs / Memory / Services), themes (`t`), the Lite view (`L` / `--lite`), the Dense view (`V` / `--dense`), and the graph-fade rendering are all live.
+All eleven tabs render real data on macOS and Linux. Cross-platform collection via `sysinfo`; aggregate disk IO routes through [`netwatch-sdk`](https://github.com/matthart1983/netwatch-sdk) so SysWatch and the NetWatch agent share a single source of truth. Recording/Replay (`R` / `--replay`), unattended recording (`--record` / `--keep`), non-interactive reports (`snapshot` / `insights` / `diff` / `why`), Settings (`,`), Help (`?`), table filter (`/` or `f`, on Procs / Memory / Services), themes (`t`), the Lite view (`L` / `--lite`), the Dense view (`V` / `--dense`), and the graph-fade rendering are all live.
 
 Lite's temp / fan / power vitals depend on platform sensors: Linux reads `/sys/class/hwmon`, `/sys/class/thermal` and RAPL; macOS needs IOKit/SMC access, so on Apple Silicon those three commonly render `--` while CPU, memory, disk and processes remain fully live. On Linux, a stopped fan the driver labels stays listed at 0 RPM rather than disappearing: Apple Silicon's `macsmc_hwmon` keeps the channels visible while the fans are off at idle. Unlabelled 0 RPM channels, usually empty headers on a desktop board, are not listed.
 
@@ -190,7 +200,7 @@ On Linux Apple Silicon the GPU has no `gpu_busy_percent` and no hwmon. Omarchy's
 ```text
 src/
 ├── main.rs              CLI + entry
-├── app.rs               Event loop, tab state, scrub plumbing
+├── app.rs               Event loop, tab state, history, the moment being shown
 ├── collect/             One Collector per subsystem; Snapshot the wire format
 │   ├── collector.rs     sysinfo-backed CPU/Mem/Procs/Net + dispatch
 │   ├── gpu.rs           ioreg AGXAccelerator / sysfs DRM / agx_stats / nvml
@@ -198,10 +208,13 @@ src/
 │   ├── power.rs         ioreg / pmset / sysfs power_supply
 │   ├── services.rs      launchctl / systemctl
 │   └── ring.rs          Bounded history + nth_back for scrubbing
-├── insights/            Pure functions over (History, &Snapshot)
+├── insights/            Pure functions over (History, &Snapshot); incidents
+├── programs.rs          Processes folded into programs
 ├── tabs/                One file per tab; thin renderers over the model
 └── ui/
-    ├── chrome.rs        Header, tab bar, footer
+    ├── chrome.rs        Header, tab bar, status line, footer
+    ├── graph.rs         Every history graph, and the marker on it
+    ├── kit.rs           Tables, tracks and time axes the tabs share
     ├── palette.rs       Single source of color truth
     └── widgets.rs       block_bar, sparkline, panel
 ```

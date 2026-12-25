@@ -1,14 +1,15 @@
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
-    text::{Line, Span},
-    widgets::Paragraph,
+    text::Span,
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::{LiveState, Snapshot, TabId, ALL_TABS};
-use crate::ui::graph::GraphStyle;
-use crate::ui::palette as p;
+use crate::app::{App, LiveState, Snapshot, TabId, ViewMode, ALL_TABS};
+use crate::ui::headline::headline;
+use crate::ui::mouse::Hit;
+use crate::ui::{kit, palette as p};
 
 /// Render the configured sample interval compactly: `1s`, `1.5s`, `250ms`.
 fn fmt_rate(tick_ms: u64) -> String {
@@ -23,314 +24,265 @@ fn fmt_rate(tick_ms: u64) -> String {
     }
 }
 
-pub fn draw_header(
-    f: &mut Frame,
-    area: Rect,
-    snap: &Snapshot,
-    live: LiveState,
-    recording: bool,
-    tick_ms: u64,
-) {
-    let mut spans: Vec<Span> = Vec::new();
-    spans.push(Span::styled(
-        " \u{25cf}",
-        Style::default().fg(p::status_good()),
-    ));
-    spans.push(Span::styled(
-        " SysWatch",
-        Style::default().fg(p::brand()).add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(
-        format!(" v{}", env!("CARGO_PKG_VERSION")),
-        Style::default().fg(p::text_muted()),
-    ));
-    spans.push(Span::styled(
-        "  \u{2502}  ",
-        Style::default().fg(p::border()),
-    ));
-    spans.push(Span::styled("host ", Style::default().fg(p::text_muted())));
-    spans.push(Span::styled(
-        snap.host.hostname.clone(),
-        Style::default().fg(p::text_primary()),
-    ));
-    spans.push(Span::styled("  ", Style::default().fg(p::text_muted())));
-    spans.push(Span::styled(
-        snap.host.os.clone(),
-        Style::default().fg(p::text_primary()),
-    ));
-    spans.push(Span::styled("  up ", Style::default().fg(p::text_muted())));
-    spans.push(Span::styled(
-        format_uptime(snap.host.uptime_secs),
-        Style::default().fg(p::text_primary()),
-    ));
-    spans.push(Span::styled(
-        "  load ",
-        Style::default().fg(p::text_muted()),
-    ));
-    spans.push(Span::styled(
-        format!(
-            "{:.2} {:.2} {:.2}",
-            snap.cpu.load_1, snap.cpu.load_5, snap.cpu.load_15
-        ),
-        Style::default().fg(p::text_primary()),
-    ));
+/// One row: the machine on the left, which moment is on screen on the right.
+pub fn draw_header(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    fill(f, area);
+    let end = area.right().saturating_sub(1);
+    let key = Style::default()
+        .fg(p::key_hint())
+        .add_modifier(Modifier::BOLD);
 
-    let (label, right_color) = match live {
-        LiveState::Live => ("LIVE", p::status_good()),
-        LiveState::Paused => ("PAUSE", p::status_warn()),
-        LiveState::Scrub => ("SCRUB", p::status_info()),
-        LiveState::Replay => ("REPLAY", p::tx_rate()),
-        LiveState::Stalled => ("STALLED", p::status_error()),
+    let newest = app.history.times.nth_back(0).copied().unwrap_or(snap.t);
+    let mut right: Vec<Span> = Vec::new();
+    let badge = |text: &str, color| {
+        Span::styled(
+            format!("{text}  "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )
     };
-    let ts: chrono::DateTime<chrono::Local> = snap.t.into();
-    // Right side is built as multiple spans so REC (when active) can
-    // stand out in red against the live-state badge color.
-    let mut right_spans: Vec<Span> = Vec::new();
-    if recording {
-        right_spans.push(Span::styled(
-            "\u{23FA} REC  ",
+    if app.recorder.is_some() {
+        right.push(badge("\u{23FA} REC", p::status_error()));
+    }
+    match app.live_state() {
+        LiveState::Stalled => right.push(badge("\u{25cf} STALLED", p::status_error())),
+        LiveState::Replay => right.push(badge("REPLAY", p::tx_rate())),
+        _ if app.paused => right.push(badge("PAUSED", p::status_warn())),
+        _ => {}
+    }
+    if app.scrub_offset > 0 {
+        let ago = newest.duration_since(snap.t).unwrap_or_default();
+        right.push(Span::styled(
+            format!("at {}", kit::clock(snap.t)),
             Style::default()
-                .fg(p::status_error())
+                .fg(p::text_primary())
+                .bg(p::selection_bg())
                 .add_modifier(Modifier::BOLD),
         ));
-    }
-    // Refresh rate sits between the live badge and the clock so the user can
-    // always see how fast the dashboard is sampling (issue #14).
-    right_spans.push(Span::styled(
-        format!("\u{25cf} {}  ", label),
-        Style::default()
-            .fg(right_color)
-            .add_modifier(Modifier::BOLD),
-    ));
-    right_spans.push(Span::styled(
-        format!("\u{27f3} {}  ", fmt_rate(tick_ms)),
-        Style::default().fg(p::text_muted()),
-    ));
-    right_spans.push(Span::styled(
-        ts.format("%H:%M:%S").to_string(),
-        Style::default()
-            .fg(right_color)
-            .add_modifier(Modifier::BOLD),
-    ));
-    let right_text_w: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
-
-    // Two paragraphs: left fills, right is a separate one-row area on the right edge.
-    let right_w = right_text_w as u16 + 1;
-    let left_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width.saturating_sub(right_w),
-        height: 1,
-    };
-    let right_area = Rect {
-        x: area.x + area.width.saturating_sub(right_w),
-        y: area.y,
-        // Clamp to the buffer: on very narrow terminals right_w can exceed
-        // area.width, which would otherwise index past the buffer edge.
-        width: right_w.min(area.width),
-        height: 1,
-    };
-
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(p::bg()).fg(p::text_primary())),
-        left_area,
-    );
-    f.render_widget(
-        Paragraph::new(Line::from(right_spans)).style(Style::default().bg(p::bg())),
-        right_area,
-    );
-}
-
-pub fn draw_tab_bar(f: &mut Frame, area: Rect, active: TabId, insight_count: usize) {
-    // Row 0: tab labels. Row 1: thin underline with corner glyphs around active.
-    let mut label_spans: Vec<Span> = Vec::new();
-    let mut underline = String::new();
-    let mut active_start: Option<usize> = None;
-    let mut active_end: Option<usize> = None;
-    let mut col: usize = 0;
-
-    for tab in ALL_TABS {
-        let badge_suffix = if *tab == TabId::Insights && insight_count > 0 {
-            format!(" {}", insight_count)
-        } else {
-            String::new()
-        };
-        let label = format!(" [{}] {}{} ", tab.glyph(), tab.title(), badge_suffix);
-        let w = label.chars().count();
-        if *tab == active {
-            label_spans.push(Span::styled(
-                label.clone(),
-                Style::default()
-                    .fg(p::active_tab())
-                    .bg(p::bg())
-                    .add_modifier(Modifier::BOLD),
-            ));
-            active_start = Some(col);
-            active_end = Some(col + w);
-            for _ in 0..w {
-                underline.push(' ');
-            }
-        } else {
-            label_spans.push(Span::styled(
-                format!(" [{}] ", tab.glyph()),
-                Style::default().fg(p::text_muted()),
-            ));
-            label_spans.push(Span::styled(
-                tab.title().to_string(),
-                Style::default().fg(p::inactive_tab()),
-            ));
-            if !badge_suffix.is_empty() {
-                label_spans.push(Span::styled(
-                    badge_suffix,
-                    Style::default()
-                        .fg(p::status_warn())
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            label_spans.push(Span::raw(" "));
-            for _ in 0..w {
-                underline.push('\u{2500}');
-            }
+        right.push(Span::styled(
+            format!("  {} ago  ", kit::span(ago)),
+            kit::muted(),
+        ));
+        if app.pin_lost {
+            right.push(Span::styled("oldest kept  ", kit::muted()));
         }
-        col += w;
-    }
-    // Pad underline to area.width.
-    while (underline.chars().count() as u16) < area.width {
-        underline.push('\u{2500}');
-    }
-    // Insert corner glyphs at active boundaries.
-    if let (Some(s), Some(e)) = (active_start, active_end) {
-        let mut chars: Vec<char> = underline.chars().collect();
-        if s < chars.len() {
-            chars[s] = '\u{2518}'; // ┘
+        right.push(Span::styled("End", key));
+        if area.width >= 100 {
+            right.push(Span::styled(" back to newest", kit::muted()));
         }
-        if e > 0 && e - 1 < chars.len() {
-            chars[e - 1] = '\u{2514}'; // └
-        }
-        underline = chars.into_iter().collect();
-    }
-
-    let label_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 1,
-    };
-    let underline_area = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: 1,
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(label_spans)).style(Style::default().bg(p::bg())),
-        label_area,
-    );
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            underline,
-            Style::default().fg(p::border()),
-        )))
-        .style(Style::default().bg(p::bg())),
-        underline_area,
-    );
-}
-
-pub fn draw_footer(
-    f: &mut Frame,
-    area: Rect,
-    graph_style: GraphStyle,
-    flash: Option<&str>,
-    show_filter: bool,
-) {
-    // Row 0: thin separator. Row 1: hotkey strip.
-    let sep_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 1,
-    };
-    let hot_area = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: 1,
-    };
-    let sep: String = std::iter::repeat('\u{2500}')
-        .take(area.width as usize)
-        .collect();
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            sep,
-            Style::default().fg(p::border()),
-        )))
-        .style(Style::default().bg(p::bg())),
-        sep_area,
-    );
-
-    let graph_label: String = format!("Graph[{}]", graph_style.label());
-    let theme_label: String = format!("Theme[{}]", crate::ui::theme::name());
-    // Footer advertises only the keys that actually do something today.
-    // Diff (D) is Phase 2 work; Profile (P) was an early aspiration
-    // that's now an explicit non-goal — see plan.md.
-    //
-    // Filter is tab-scoped, so the hint is too: advertising it on the
-    // nine tabs with nothing to search is what made issue #20 read as a
-    // broken keybinding rather than a missing feature.
-    let nav: &[(&str, &str)] = if show_filter {
-        &[("/f", "Filter"), ("q", "Quit"), ("1-9", "Tab")]
     } else {
-        &[("q", "Quit"), ("1-9", "Tab")]
-    };
-    let groups: &[&[(&str, &str)]] = &[
-        &[("p", "Pause"), (",", "Settings")],
-        &[("S", "Snapshot"), ("R", "Record")],
-        &[("g", graph_label.as_str()), ("t", theme_label.as_str())],
-        nav,
-        &[("?", "Help")],
+        if app.live_state() == LiveState::Live {
+            right.push(badge("\u{25cf} live", p::status_good()));
+        }
+        if !app.replay_mode {
+            right.push(Span::styled(
+                format!("every {}  ", fmt_rate(app.user_config.tick_ms)),
+                kit::muted(),
+            ));
+        }
+        right.push(Span::styled(kit::clock(snap.t), kit::plain()));
+    }
+    let right_w: u16 = right.iter().map(|s| s.content.width() as u16).sum();
+    let mut x = end.saturating_sub(right_w).max(area.x);
+    for s in &right {
+        x = kit::put(f, x, area.y, area.right(), &s.content, s.style);
+    }
+
+    // As much of the machine as fits beside it, most useful first.
+    let room = end.saturating_sub(right_w + 2);
+    let load = format!(
+        "load {:.1} of {} cores",
+        snap.cpu.load_1,
+        snap.cpu.per_core.len()
+    );
+    let parts = [
+        ("syswatch".to_string(), kit::bold().fg(p::brand())),
+        (snap.host.hostname.clone(), kit::plain()),
+        (snap.host.os.clone(), kit::muted()),
+        (
+            format!("up {}", format_uptime(snap.host.uptime_secs)),
+            kit::muted(),
+        ),
+        (load, kit::muted()),
     ];
-    // Transient flash takes the whole footer when active — used by the
-    // S snapshot key to confirm the dump path. Cleaner than wedging it
-    // between hotkey groups.
-    if let Some(msg) = flash {
-        let line = Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                msg.to_string(),
-                Style::default()
-                    .fg(p::status_good())
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        f.render_widget(
-            Paragraph::new(line).style(Style::default().bg(p::bg())),
-            hot_area,
-        );
+    let mut x = area.x + 1;
+    for (text, style) in parts {
+        if x + text.width() as u16 > room {
+            break;
+        }
+        x = kit::put(f, x, area.y, room, &text, style) + 2;
+    }
+}
+
+/// One row of tab names, each behind the key that opens it. Without room for
+/// all names, only the open tab keeps its own.
+pub fn draw_tab_bar(f: &mut Frame, area: Rect, app: &App) {
+    let active = app.active;
+    let findings = app.displayed_findings();
+    fill(f, area);
+    let badge = match findings.len() {
+        0 => String::new(),
+        n => format!(" {n}"),
+    };
+    let worst = findings.iter().map(|i| i.severity).max();
+    let suffix = |t: TabId| if t == TabId::Insights { badge.len() } else { 0 };
+    let full: usize = ALL_TABS
+        .iter()
+        .map(|t| t.glyph().len() + t.title().len() + 4 + suffix(*t))
+        .sum();
+    let wide = full <= area.width as usize;
+    let end = area.right();
+    let mut x = area.x + 1;
+    for tab in ALL_TABS {
+        let open = *tab == active;
+        let from = x;
+        let (key_style, name_style) = if open {
+            let s = Style::default()
+                .fg(p::active_tab())
+                .bg(p::selection_bg())
+                .add_modifier(Modifier::BOLD);
+            (s, s)
+        } else {
+            (
+                Style::default().fg(p::key_hint()),
+                Style::default().fg(p::inactive_tab()),
+            )
+        };
+        if open {
+            x = kit::put(f, x, area.y, end, " ", name_style);
+        } else {
+            x += 1;
+        }
+        x = kit::put(f, x, area.y, end, tab.glyph(), key_style);
+        if wide || open {
+            x = kit::put(f, x, area.y, end, &format!(" {}", tab.title()), name_style);
+        }
+        if *tab == TabId::Insights {
+            if let Some(worst) = worst {
+                x = kit::put(
+                    f,
+                    x,
+                    area.y,
+                    end,
+                    &badge,
+                    name_style
+                        .fg(kit::severity_color(worst))
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+        }
+        if open {
+            x = kit::put(f, x, area.y, end, " ", name_style);
+        } else {
+            x += 1;
+        }
+        let label = Rect::new(from, area.y, x.saturating_sub(from), 1);
+        app.hits.add(label.intersection(area), Hit::Tab(*tab));
+    }
+}
+
+/// The verdict on the displayed moment, in one sentence.
+pub fn draw_status(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    fill(f, area);
+    status_line(f, area, app, snap);
+}
+
+/// [`draw_status`] on a row the caller has already painted. In the views
+/// without a footer line a message that was just flashed takes its place.
+pub fn status_line(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    let end = area.right();
+    if let Some(msg) = app.flash_text().filter(|_| app.view_mode != ViewMode::Full) {
+        kit::put(f, area.x, area.y, end, msg, kit::bold());
         return;
     }
+    let h = headline(app, snap);
+    let x = kit::put(
+        f,
+        area.x,
+        area.y,
+        end,
+        "\u{258c}",
+        Style::default().fg(h.color),
+    );
+    let title = if h.quiet {
+        Style::default().fg(h.color)
+    } else {
+        Style::default().fg(h.color).add_modifier(Modifier::BOLD)
+    };
+    let x = kit::put(f, x, area.y, end, &h.title, title);
+    kit::put(f, x + 2, area.y, end, &h.detail, kit::muted());
+}
 
-    let mut spans: Vec<Span> = vec![Span::raw(" ")];
-    for (gi, group) in groups.iter().enumerate() {
-        if gi > 0 {
-            spans.push(Span::styled(" \u{2502} ", Style::default().fg(p::border())));
-        }
-        for (k, label) in *group {
-            spans.push(Span::styled(
-                k.to_string(),
-                Style::default()
-                    .fg(p::key_hint())
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                format!(":{} ", label),
-                Style::default().fg(p::text_muted()),
-            ));
+/// The keys that do something on this tab, most useful first; what doesn't
+/// fit is in the help.
+fn footer_keys(app: &App) -> Vec<(&'static str, &'static str)> {
+    let mut keys: Vec<(&str, &str)> = match app.active {
+        TabId::Procs => vec![
+            ("\u{2191}\u{2193}", "select"),
+            ("Enter", "open"),
+            ("/", "filter"),
+            ("s", "sort"),
+            ("G", if app.proc_grouped { "ungroup" } else { "group" }),
+            ("d", "details"),
+        ],
+        TabId::Memory => vec![("/", "filter")],
+        TabId::Services => vec![
+            ("\u{2191}\u{2193}", "select"),
+            ("/", "filter"),
+            ("s", "sort"),
+            ("a", if app.services_all { "running" } else { "all" }),
+        ],
+        TabId::Timeline => vec![("Enter", "programs at this moment")],
+        TabId::Insights => vec![("\u{2191}\u{2193}", "select"), ("Enter", "go there")],
+        _ => vec![],
+    };
+    if app.scrub_offset > 0 {
+        keys.extend([
+            ("\u{2190} \u{2192}", "step"),
+            ("[ ]", "incident"),
+            ("End", "newest"),
+        ]);
+    } else {
+        keys.push(("\u{2190} \u{2192}", "look back"));
+        if !app.history.incidents.is_empty() {
+            keys.push(("[", "last incident"));
         }
     }
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(p::bg())),
-        hot_area,
-    );
+    keys.extend([("V", "view"), ("R", "record"), ("S", "snapshot")]);
+    keys
+}
+
+pub fn draw_footer(f: &mut Frame, area: Rect, app: &App, flash: Option<&str>) {
+    fill(f, area);
+    if let Some(msg) = flash {
+        let style = Style::default()
+            .fg(p::status_good())
+            .add_modifier(Modifier::BOLD);
+        kit::put(f, area.x + 1, area.y, area.right(), msg, style);
+        return;
+    }
+    let key = Style::default()
+        .fg(p::key_hint())
+        .add_modifier(Modifier::BOLD);
+    let mut end = area.right().saturating_sub(1);
+    for (k, label) in [("q", "quit"), ("?", "help")] {
+        let w = (k.len() + 1 + label.len()) as u16;
+        let x = end.saturating_sub(w).max(area.x);
+        let after = kit::put(f, x, area.y, end, k, key);
+        kit::put(f, after + 1, area.y, end, label, kit::muted());
+        end = x.saturating_sub(3);
+    }
+    let mut x = area.x + 1;
+    for (k, label) in footer_keys(app) {
+        if x + (k.width() + 1 + label.width()) as u16 > end {
+            break;
+        }
+        x = kit::put(f, x, area.y, end, k, key);
+        x = kit::put(f, x + 1, area.y, end, label, kit::muted()) + 3;
+    }
+}
+
+fn fill(f: &mut Frame, area: Rect) {
+    f.buffer_mut().set_style(area, Style::default().bg(p::bg()));
 }
 
 fn format_uptime(secs: u64) -> String {

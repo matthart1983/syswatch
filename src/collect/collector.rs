@@ -43,6 +43,10 @@ pub struct Collector {
     last_disk_write: u64,
     last_iface: HashMap<String, (u64, u64)>, // name -> (rx, tx)
     last_proc_io: HashMap<u32, (u64, u64)>,  // pid -> cumulative (read, written) bytes
+    #[cfg(target_os = "linux")]
+    disk_busy: super::linux::DiskBusy,
+    #[cfg(target_os = "linux")]
+    proc_links: super::linux::ProcLinks,
     /// Base per-process rows from the last actual refresh. `collect_procs`
     /// re-reads `/proc/<pid>/status` per process (for thread count and peak
     /// RSS) and clones every name/cmdline string, on top of walking every
@@ -51,6 +55,8 @@ pub struct Collector {
     /// all. Cloned and re-merged with the per-tick bw/gpu/mem detail on
     /// every sample; only rebuilt when `procs_stale`.
     cached_procs: Vec<ProcTick>,
+    /// The list of the last snapshot, for the next to share records with.
+    last_procs: super::ProcList,
     gpu: GpuDiscovery,
     power: PowerCollector,
     proc_bw: ProcessBandwidthCollector,
@@ -140,7 +146,12 @@ impl Collector {
             last_disk_write: 0,
             last_iface: HashMap::new(),
             last_proc_io: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            disk_busy: Default::default(),
+            #[cfg(target_os = "linux")]
+            proc_links: Default::default(),
             cached_procs: Vec::new(),
+            last_procs: Default::default(),
             gpu: GpuDiscovery::new(),
             power: PowerCollector::new(),
             proc_bw: ProcessBandwidthCollector::new(),
@@ -221,6 +232,14 @@ impl Collector {
                 .map(|t| now.duration_since(t).as_secs_f64().max(0.001))
                 .unwrap_or(dt_secs);
             self.cached_procs = self.collect_procs(refresh_dt);
+            if prior_refresh.is_none() {
+                // CPU use is the difference between two scans, so the first
+                // list falls far short of the machine's total. That is no
+                // sign of processes missing from it.
+                for p in &mut self.cached_procs {
+                    p.ended_children_cpu_pct = Some(0.0);
+                }
+            }
         }
         let mut procs = self.cached_procs.clone();
         // Per-PID bandwidth — measured (nettop) on macOS, attributed
@@ -316,7 +335,7 @@ impl Collector {
             disks,
             disk_io,
             net,
-            procs,
+            procs: procs.into(),
             gpus,
             power,
             services,
@@ -326,6 +345,9 @@ impl Collector {
         // Single choke point for terminal-escape scrubbing — every string
         // above came from the kernel or another user's process (issue #21).
         scrub_snapshot(&mut snap);
+        // After every change to the records, or they would be copied again.
+        snap.procs.share_with(&self.last_procs);
+        self.last_procs = snap.procs.clone();
         snap
     }
 
@@ -363,6 +385,10 @@ impl Collector {
             swap_total_bytes: self.sys.total_swap(),
             swap_used_bytes: self.sys.used_swap(),
             pressure_level: mem_pressure_level(),
+            #[cfg(target_os = "linux")]
+            shmem_bytes: super::linux::shmem_bytes(),
+            #[cfg(not(target_os = "linux"))]
+            shmem_bytes: None,
         }
     }
 
@@ -435,6 +461,10 @@ impl Collector {
                 write_bytes_total: write_total,
                 read_rate,
                 write_rate,
+                #[cfg(target_os = "linux")]
+                busy_pct: self.disk_busy.sample(),
+                #[cfg(not(target_os = "linux"))]
+                busy_pct: None,
             },
         )
     }
@@ -583,8 +613,12 @@ impl Collector {
                 mem_swap: None,
                 mem_peak,
                 power_w: None,
+                ended_children_cpu_pct: None,
+                service: None,
             });
         }
+        #[cfg(target_os = "linux")]
+        self.proc_links.fill(&mut out, dt);
         self.last_proc_io = next_io;
 
         out.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
@@ -920,6 +954,16 @@ mod tests {
     /// `io_write_rate` to spike on the refresh tick because the byte
     /// delta was divided by the per-tick interval instead of the actual
     /// time since the last refresh.
+    #[test]
+    fn the_first_scan_does_not_report_missing_processes() {
+        let mut snap = Collector::new(1000).sample();
+        for core in &mut snap.cpu.per_core {
+            *core = 100.0;
+        }
+        snap.cpu.usage_pct = 100.0;
+        assert_eq!(crate::programs::unlisted(&snap), None);
+    }
+
     #[test]
     fn procs_cache_is_reused_within_the_refresh_window() {
         let mut c = Collector::new(1000);

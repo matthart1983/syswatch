@@ -27,6 +27,11 @@ pub fn inactive_tab() -> Color {
 pub fn border() -> Color {
     theme::active().border
 }
+/// The displayed moment's marker in every graph. The graphs themselves use
+/// the accent colors, so this is the plain text color to stand out from them.
+pub fn cursor() -> Color {
+    theme::active().text_primary
+}
 pub fn separator() -> Color {
     theme::active().separator
 }

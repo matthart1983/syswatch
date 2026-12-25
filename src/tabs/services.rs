@@ -1,6 +1,10 @@
+//! System services: what failed, what runs and what it costs.
+
+use std::collections::HashMap;
+
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
@@ -8,211 +12,193 @@ use ratatui::{
 
 use crate::app::{App, ServiceSort, Snapshot};
 use crate::collect::{ServiceStatus, ServiceTick};
-use crate::ui::{palette as p, widgets::panel};
+use crate::programs::mem_of;
+use crate::ui::mouse::Hit;
+use crate::ui::{
+    kit::{self, left, right},
+    palette as p,
+    widgets::human_bytes,
+};
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // sort strip
-            Constraint::Min(0),    // table
-            Constraint::Length(7), // detail
-        ])
-        .split(area);
-
-    draw_sort_strip(f, v[0], app, snap);
-    let sorted = filtered_sorted(
-        &snap.services,
-        app.service_sort,
-        app.filter_active.as_deref(),
-    );
-    draw_table(f, v[1], app, &sorted);
-    draw_detail(f, v[2], &sorted, app.service_sel);
+/// What the processes of one service add up to.
+#[derive(Debug, Default, Clone, Copy)]
+struct Usage {
+    /// Its oldest process, for units systemd was not asked about.
+    pid: Option<u32>,
+    procs: usize,
+    cpu_pct: f32,
+    mem: u64,
 }
 
-fn draw_sort_strip(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    // While typing, the strip becomes the filter input box — same
-    // treatment as the Procs tab so the interaction reads identically
-    // wherever the user triggers it.
-    if app.filter_input {
-        f.render_widget(
-            Paragraph::new(crate::ui::widgets::filter_input_line(&app.filter_buf))
-                .style(Style::default().bg(p::bg())),
-            area,
-        );
-        return;
-    }
-
-    let (running, idle, failed, unknown) = counts(&snap.services);
-    let mut spans: Vec<Span> = Vec::new();
-    spans.push(Span::styled(" sort ", Style::default().fg(p::text_muted())));
-    for s in ServiceSort::ALL.iter() {
-        let active = *s == app.service_sort;
-        let label = format!(" {} ", s.label());
-        if active {
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(p::brand())
-                    .bg(p::selection_bg())
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled("\u{25BC} ", Style::default().fg(p::brand())));
-        } else {
-            spans.push(Span::styled(label, Style::default().fg(p::text_primary())));
-            spans.push(Span::raw(" "));
+/// Per unit, by its name without the `.service`.
+fn usage(snap: &Snapshot) -> HashMap<&str, Usage> {
+    let mut out: HashMap<&str, Usage> = HashMap::new();
+    for t in &snap.procs {
+        if let Some(unit) = &t.service {
+            let u = out.entry(bare(unit)).or_default();
+            u.procs += 1;
+            u.pid = Some(u.pid.map_or(t.pid, |p| p.min(t.pid)));
+            u.cpu_pct += t.cpu_pct;
+            u.mem += mem_of(t);
         }
     }
-    spans.push(Span::raw("    "));
-    // With a filter applied, lead with the match count so the narrowing
-    // is visible — the status tallies below still describe the whole set.
-    if let Some(needle) = app.filter_active.as_deref() {
-        let visible = filtered_sorted(&snap.services, app.service_sort, Some(needle)).len();
-        spans.push(Span::styled(
-            format!(
-                "{}/{} services  filter: \"{}\"   / f:edit  ",
-                visible,
-                snap.services.len(),
-                needle
-            ),
-            Style::default().fg(p::brand()),
-        ));
-    } else {
-        spans.push(Span::styled(
-            format!("{} total  ", snap.services.len()),
-            Style::default().fg(p::text_muted()),
-        ));
-    }
-    spans.push(Span::styled(
-        format!("{} running  ", running),
-        Style::default()
-            .fg(p::status_good())
-            .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(
-        format!("{} idle  ", idle),
-        Style::default().fg(p::text_muted()),
-    ));
-    spans.push(Span::styled(
-        format!("{} failed  ", failed),
-        Style::default()
-            .fg(if failed > 0 {
-                p::status_error()
-            } else {
-                p::text_muted()
-            })
-            .add_modifier(Modifier::BOLD),
-    ));
-    if unknown > 0 {
-        spans.push(Span::styled(
-            format!("{} unknown", unknown),
-            Style::default().fg(p::text_muted()),
-        ));
-    }
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(p::bg())),
-        area,
-    );
+    out
 }
 
-fn draw_table(f: &mut Frame, area: Rect, app: &App, services: &[ServiceTick]) {
-    let block = panel("SERVICES");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+fn bare(unit: &str) -> &str {
+    unit.strip_suffix(".service").unwrap_or(unit)
+}
 
-    if services.is_empty() {
-        f.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(
-                "No services reported (collector not yet sampled or platform unsupported).",
-                Style::default().fg(p::text_muted()),
-            )]))
-            .style(Style::default().bg(p::bg())),
-            inner,
+/// The rows in the order they are drawn: failed units, then running ones.
+/// The rest only when asked for, or when a filter could match them.
+pub(crate) fn shown(app: &App, snap: &Snapshot) -> Vec<ServiceTick> {
+    let filter = app.filter_active.as_deref();
+    let mut rows = filtered_sorted(&snap.services, app.service_sort, filter);
+    if app.service_sort == ServiceSort::Memory {
+        let usage = usage(snap);
+        let mem = |s: &ServiceTick| usage.get(bare(&s.name)).map_or(0, |u| u.mem);
+        rows.sort_by_key(|s| (s.status != ServiceStatus::Failed, std::cmp::Reverse(mem(s))));
+    }
+    let matters =
+        |s: &ServiceTick| matches!(s.status, ServiceStatus::Failed | ServiceStatus::Running);
+    if !app.services_all && filter.is_none() && rows.iter().any(matters) {
+        rows.retain(matters);
+    }
+    rows
+}
+
+pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    let rows = shown(app, snap);
+    let detail = if area.height >= 20 { 7 } else { 0 };
+    let [table, below] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(detail)]).areas(area);
+    draw_table(f, table, app, snap, &rows);
+    if detail > 0 {
+        draw_detail(f, below, snap, &rows, app.service_sel);
+    }
+}
+
+fn draw_table(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, rows: &[ServiceTick]) {
+    let (running, idle, failed, unknown) = counts(&snap.services);
+    let mut note = format!("{failed} failed, {running} running");
+    if let Some(text) = &app.filter_active {
+        note = format!(
+            "{} of {}   filter \"{text}\"",
+            rows.len(),
+            snap.services.len()
         );
+    } else if rows.len() < snap.services.len() {
+        note += &format!(", {} not needed now", idle + unknown);
+    }
+    note += &format!("   sort {} \u{25bc}", app.service_sort.label());
+    let inner = kit::boxed(f, area, "services", &note);
+    let end = inner.right();
+    let mut y = inner.y;
+    if app.filter_input {
+        f.render_widget(
+            Paragraph::new(crate::ui::widgets::filter_input_line(&app.filter_buf)),
+            Rect { height: 1, ..inner },
+        );
+        y += 1;
+    }
+    if rows.is_empty() {
+        let text = if snap.services.is_empty() {
+            "No services reported (not sampled yet, or not supported here)."
+        } else {
+            "no match"
+        };
+        kit::put(f, inner.x, y, end, text, kit::muted());
+        return;
+    }
+    if y >= inner.bottom() {
         return;
     }
 
-    let header = Line::from(vec![
-        Span::styled(format!("{:<8} ", "STATUS"), header_style()),
-        Span::styled(format!("{:>7} ", "PID"), header_style()),
-        Span::styled(format!("{:>5} ", "EXIT"), header_style()),
-        Span::styled("NAME", header_style()),
-    ]);
-
-    let take = inner.height.saturating_sub(1) as usize;
-    let sel_clamped = app.service_sel.min(services.len().saturating_sub(1));
-    let start = sel_clamped.saturating_sub(take.saturating_sub(1));
-    let end = (start + take).min(services.len());
-
-    let mut lines = vec![header];
-    let rendered_rows = services[start..end].iter().count();
-    for (i, svc) in services[start..end].iter().enumerate() {
-        let abs = start + i;
-        let selected = abs == sel_clamped;
-        let row_bg = if selected { p::selection_bg() } else { p::bg() };
-        let row_alpha = if app.user_config.graph_fade && !selected {
-            crate::ui::graph::row_fade_alpha(i, rendered_rows)
-        } else {
-            1.0
-        };
-        let (status_color, status_label) = status_style(svc.status);
-        let pid_text = svc.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into());
-        let exit_text = svc
-            .exit_code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "—".into());
-        let exit_color = match svc.exit_code {
-            Some(c) if c < 0 => p::status_warn(), // killed by signal — common on macOS
-            Some(c) if c > 0 => p::status_error(),
-            _ => p::text_muted(),
-        };
-        let spans = vec![
-            Span::styled(
-                format!(" {:<7} ", status_label),
-                Style::default()
-                    .fg(status_color)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:>7} ", pid_text),
-                Style::default().fg(p::text_primary()).bg(row_bg),
-            ),
-            Span::styled(
-                format!("{:>5} ", exit_text),
-                Style::default().fg(exit_color).bg(row_bg),
-            ),
-            Span::styled(
-                svc.name.clone(),
-                Style::default().fg(p::text_primary()).bg(row_bg),
-            ),
-            Span::styled(
-                fill_remainder(inner.width as usize, &svc.name),
-                Style::default().bg(row_bg),
-            ),
-        ];
-        let spans = if (row_alpha - 1.0).abs() < f32::EPSILON {
-            spans
-        } else {
-            crate::ui::graph::fade_spans_fg(spans, p::bg(), row_alpha)
-        };
-        lines.push(Line::from(spans));
+    // Which columns there is anything to put in.
+    let usage = usage(snap);
+    let measured = !usage.is_empty();
+    let exits = rows.iter().any(|s| s.exit_code.is_some_and(|c| c != 0));
+    let mut cols = vec![
+        left("STATUS", 7),
+        left("SERVICE", (inner.width / 3).clamp(20, 36)),
+    ];
+    let pid = |s: &ServiceTick| s.pid.or_else(|| usage.get(bare(&s.name))?.pid);
+    let pids = rows.iter().any(|s| pid(s).is_some());
+    if pids {
+        cols.push(right("PID", 7));
     }
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        inner,
-    );
+    if exits {
+        cols.push(right("EXIT", 5));
+    }
+    if measured {
+        cols.extend([right("PROCS", 5), right("CPU%", 6), right("MEMORY", 9)]);
+    }
+    let dx = kit::head(f, inner.x, y, end, &cols);
+    kit::put(f, dx, y, end, "WHAT IT IS", kit::muted());
+    y += 1;
+
+    let fit = inner.bottom().saturating_sub(y) as usize;
+    let sel = app.service_sel.min(rows.len() - 1);
+    let first = sel.saturating_sub(fit.saturating_sub(1));
+    for (i, s) in rows.iter().enumerate().skip(first).take(fit) {
+        app.hits.add(
+            Rect {
+                y,
+                height: 1,
+                ..inner
+            },
+            Hit::Service(i),
+        );
+        if i == sel {
+            kit::select(f, inner, y);
+        }
+        let (color, status) = status_style(s.status);
+        let mut v = vec![
+            (status.to_string(), Style::default().fg(color)),
+            (bare(&s.name).to_string(), kit::plain()),
+        ];
+        if pids {
+            let pid = pid(s).map(|p| p.to_string()).unwrap_or_default();
+            v.push((pid, kit::muted()));
+        }
+        if exits {
+            let color = match s.exit_code {
+                // Ended by a signal, which is common on macOS.
+                Some(c) if c < 0 => p::status_warn(),
+                Some(c) if c > 0 => p::status_error(),
+                _ => p::text_muted(),
+            };
+            let code = s.exit_code.filter(|c| *c != 0);
+            v.push((
+                code.map(|c| c.to_string()).unwrap_or_default(),
+                Style::default().fg(color),
+            ));
+        }
+        if let Some(u) = usage.get(bare(&s.name)) {
+            v.extend([
+                (u.procs.to_string(), kit::muted()),
+                (kit::cpu_or_blank(u.cpu_pct), kit::plain()),
+                (human_bytes(u.mem), kit::plain()),
+            ]);
+        }
+        kit::row(f, inner.x, y, end, &cols, &v);
+        // systemd's own state words lead the description; the first column
+        // already says them.
+        let what = match s.detail.split_once(" \u{2014} ") {
+            Some((_, what)) if s.status == ServiceStatus::Running => what,
+            _ => &s.detail,
+        };
+        kit::put(f, dx, y, end, what, kit::muted());
+        y += 1;
+    }
 }
 
-fn draw_detail(f: &mut Frame, area: Rect, services: &[ServiceTick], sel: usize) {
+fn draw_detail(f: &mut Frame, area: Rect, snap: &Snapshot, services: &[ServiceTick], sel: usize) {
     let Some(svc) = services.get(sel.min(services.len().saturating_sub(1))) else {
-        let block = panel("DETAIL");
-        f.render_widget(block, area);
+        kit::boxed(f, area, "details", "");
         return;
     };
-    let block = panel(format!("{}  -  detail", svc.name));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let inner = kit::boxed(f, area, &svc.name, "");
 
     let (status_color, status_label) = status_style(svc.status);
     let lines = vec![
@@ -221,16 +207,14 @@ fn draw_detail(f: &mut Frame, area: Rect, services: &[ServiceTick], sel: usize) 
                 format!("{:<10} ", "status"),
                 Style::default().fg(p::text_muted()),
             ),
-            Span::styled(
-                status_label,
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(status_label, Style::default().fg(status_color)),
         ]),
         kv(
             "pid",
-            svc.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
+            svc.pid
+                .or_else(|| usage(snap).get(bare(&svc.name))?.pid)
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "—".into()),
             p::text_primary(),
         ),
         kv(
@@ -248,11 +232,11 @@ fn draw_detail(f: &mut Frame, area: Rect, services: &[ServiceTick], sel: usize) 
     );
 }
 
-fn status_style(s: ServiceStatus) -> (ratatui::style::Color, &'static str) {
+fn status_style(s: ServiceStatus) -> (Color, &'static str) {
     match s {
-        ServiceStatus::Running => (p::status_good(), "RUN"),
-        ServiceStatus::Idle => (p::text_muted(), "IDLE"),
-        ServiceStatus::Failed => (p::status_error(), "FAIL"),
+        ServiceStatus::Running => (p::status_good(), "running"),
+        ServiceStatus::Idle => (p::text_muted(), "idle"),
+        ServiceStatus::Failed => (p::status_error(), "failed"),
         ServiceStatus::Unknown => (p::border(), "?"),
     }
 }
@@ -299,7 +283,7 @@ fn sort_services(services: &[ServiceTick], key: ServiceSort) -> Vec<ServiceTick>
     let mut out = services.to_vec();
     match key {
         ServiceSort::Name => out.sort_by(|a, b| a.name.cmp(&b.name)),
-        ServiceSort::Status => out.sort_by(|a, b| {
+        ServiceSort::Status | ServiceSort::Memory => out.sort_by(|a, b| {
             // Failed first, then Running, then Idle, then Unknown.
             let rank = |s: &ServiceTick| match s.status {
                 ServiceStatus::Failed => 0,
@@ -319,27 +303,11 @@ fn sort_services(services: &[ServiceTick], key: ServiceSort) -> Vec<ServiceTick>
     out
 }
 
-fn kv(k: &str, v: String, val_color: ratatui::style::Color) -> Line<'static> {
+fn kv(k: &str, v: String, val_color: Color) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{:<10} ", k), Style::default().fg(p::text_muted())),
         Span::styled(v, Style::default().fg(val_color)),
     ])
-}
-
-fn fill_remainder(width: usize, used: &str) -> String {
-    // 1 + 7 + 1 + 7 + 1 + 5 + 1 = 23 chars before the name column
-    let used_w = 23 + used.chars().count();
-    if width > used_w {
-        " ".repeat(width - used_w)
-    } else {
-        String::new()
-    }
-}
-
-fn header_style() -> Style {
-    Style::default()
-        .fg(p::text_muted())
-        .add_modifier(Modifier::BOLD)
 }
 
 #[cfg(test)]

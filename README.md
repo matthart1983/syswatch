@@ -42,14 +42,16 @@ and an armv5te build for older NAS hardware.
 ## Run
 
 ```bash
-syswatch                       # twelve tabs, default 1 Hz refresh
+syswatch                       # eleven tabs, default 1 Hz refresh
 syswatch --lite                # one 80×24 screen
 syswatch --dense               # all main subsystems, designed for 130×44
 syswatch --tab procs           # start on Processes
 ```
 
-`1`–`9`, `0`, `-` and `+` switch tabs. `V` cycles views, `?` shows help, `q` quits.
-Use `←` / `→` to scrub recent history and `End` to return live.
+`1`–`9`, `0` and `-` switch tabs, and so does a click. `V` cycles views, `?` shows help, `q` quits.
+`←` / `→` step back through recent history in every view, `[` / `]` jump between
+incidents, and `End` returns to live. While you look back, every number shows
+that moment and a marker shows it on every history graph.
 
 [Every keybinding](docs/REFERENCE.md#keys) · [Full-view demo](demo.gif)
 
@@ -57,18 +59,17 @@ Use `←` / `→` to scrub recent history and `End` to return live.
 
 | Key | Tab | Shows |
 |---|---|---|
-| 1 | Overview | Activity across subsystems |
+| 1 | Overview | Every subsystem, the busiest programs and current findings |
 | 2 | CPU | CPU usage, load and per-core activity |
-| 3 | Memory | Memory use, swap and pressure |
-| 4 | Disks | Disk read/write activity |
-| 5 | Filesystems | Capacity, inode use and mounts |
-| 6 | Procs | Processes, resource use, sorting and filtering |
-| 7 | GPU | Utilisation and memory, where available |
-| 8 | Power | Battery and available power measurements |
-| 9 | Services | systemd or launchd services |
-| 0 | Net | Network traffic |
-| - | Timeline | Session events and history scrubbing |
-| + | Insights | Anomalies and suggested tabs to investigate |
+| 3 | Memory | Memory use, what holds it, and history per program |
+| 4 | Disks | Read and write activity, volumes, and the programs using the disk |
+| 5 | Procs | Programs and their processes, sorting and filtering |
+| 6 | GPU | Utilisation, memory and programs using it, where available |
+| 7 | Power | Temperature, power, fans and battery, where available |
+| 8 | Services | systemd or launchd services, with CPU and memory on Linux |
+| 9 | Net | Network traffic |
+| 0 | Timeline | All history on one time axis, incidents, and what changed |
+| - | Insights | What was found at this moment, and what was checked and not raised |
 
 ## Views
 
@@ -93,7 +94,7 @@ syswatch why                         # sample for 30s, explain detected anomalie
 syswatch diff before.swr after.swr   # compare recordings
 ```
 
-Live scrubbing holds 120 samples (two minutes at the default refresh rate).
+Live scrubbing holds 240 samples (four minutes at the default refresh rate).
 Record longer sessions to disk. Headless recording rotates files and prunes old
 chunks according to `--keep`; it runs until stopped.
 [Recording and report details](docs/REFERENCE.md#whats-distinctive).

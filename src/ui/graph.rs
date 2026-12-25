@@ -17,7 +17,7 @@
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::Span,
     Frame,
 };
@@ -27,10 +27,11 @@ use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphStyle {
-    /// Solid stacked block glyphs `▁▂▃▄▅▆▇█`, tiled across the full row count.
+    /// Solid block glyphs `▁▂▃▄▅▆▇█`, stacked bottom-up over the full row
+    /// count, one column per sample.
     Bars,
-    /// btop-style braille area plot: each column filled bottom-up to the
-    /// sample's pixel height. 4× vertical resolution over Bars.
+    /// btop-style braille area plot: every sample is one dot wide, so a
+    /// character cell holds two of them, filled bottom-up in quarter rows.
     Dots,
 }
 
@@ -39,6 +40,13 @@ impl GraphStyle {
         match self {
             GraphStyle::Bars => "bars",
             GraphStyle::Dots => "dots",
+        }
+    }
+    /// Samples side by side in one character cell.
+    pub fn per_cell(self) -> usize {
+        match self {
+            GraphStyle::Bars => 1,
+            GraphStyle::Dots => 2,
         }
     }
     pub fn next(self) -> GraphStyle {
@@ -55,13 +63,147 @@ impl GraphStyle {
 #[derive(Debug, Clone, Copy)]
 pub struct GraphOpts {
     /// Apply right-bright / left-dim color gradient per column AND draw a
-    /// faint dot grid behind the data. Off → original solid-color look.
+    /// faint dot grid behind the data. The `terminal` theme dims the older
+    /// half instead and has no grid. Off → original solid-color look.
     pub fade: bool,
+    /// How many samples back from the newest the displayed moment is. Above
+    /// 0 the graph shows a window that contains that moment and marks it, so
+    /// every graph points at the snapshot the numbers come from (issue #67).
+    pub back: usize,
 }
 
 impl Default for GraphOpts {
     fn default() -> Self {
-        Self { fade: false }
+        Self {
+            fade: false,
+            back: 0,
+        }
+    }
+}
+
+/// The displayed moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    /// Its sample in the series.
+    pub sample: usize,
+    /// The column of cells it is in.
+    pub col: usize,
+    /// What marks it: half a cell where a sample is half a cell wide.
+    pub mark: char,
+}
+
+/// Which samples a graph of a given width shows, and where in it the
+/// displayed moment falls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// Sample range `start..end` of the series, oldest first.
+    pub start: usize,
+    pub end: usize,
+    /// Samples there is room for before the first one.
+    pad: usize,
+    /// Samples per cell, see [`GraphStyle::per_cell`].
+    per: usize,
+    /// `None` when the displayed moment is the newest one.
+    pub cursor: Option<Cursor>,
+}
+
+impl Window {
+    /// `width` is in cells and `back` counts from the newest sample. The
+    /// window follows the newest samples until the moment reaches the middle
+    /// of the graph, then scrolls with it, and stops at the oldest sample.
+    pub fn new(len: usize, width: usize, back: usize, per: usize) -> Self {
+        let room = width * per;
+        if len == 0 || room == 0 {
+            return Self {
+                start: 0,
+                end: 0,
+                pad: room,
+                per,
+                cursor: None,
+            };
+        }
+        let back = back.min(len - 1);
+        let hidden = back.saturating_sub(room / 2).min(len.saturating_sub(room));
+        let end = len - hidden;
+        let start = end.saturating_sub(room);
+        let mut win = Self {
+            start,
+            end,
+            pad: room - (end - start),
+            per,
+            cursor: None,
+        };
+        if back > 0 {
+            let sample = len - 1 - back;
+            let slot = win.pad + sample - start;
+            win.cursor = Some(Cursor {
+                sample,
+                col: slot / per,
+                mark: match (per, slot % per) {
+                    (1, _) => '\u{2503}', // ┃
+                    (_, 0) => '\u{258c}', // ▌
+                    _ => '\u{2590}',      // ▐
+                },
+            });
+        }
+        win
+    }
+
+    /// The visible part of `series`.
+    pub fn slice<'a, T>(&self, series: &'a [T]) -> &'a [T] {
+        &series[self.start.min(series.len())..self.end.min(series.len())]
+    }
+
+    /// The column of cells `sample` is drawn in.
+    pub fn col(&self, sample: usize) -> Option<usize> {
+        (self.start..self.end)
+            .contains(&sample)
+            .then(|| (self.pad + sample - self.start) / self.per)
+    }
+
+    /// The first column with a sample in it.
+    pub fn first_col(&self) -> usize {
+        self.pad / self.per
+    }
+
+    /// The newest sample drawn in column `col`.
+    pub fn sample_at(&self, col: usize) -> Option<usize> {
+        let slot = col * self.per + self.per - 1;
+        let sample = self.start + slot.checked_sub(self.pad)?;
+        (sample < self.end).then_some(sample)
+    }
+}
+
+/// Fraction of its color a sample newer than the displayed moment keeps.
+const AFTER_ALPHA: f32 = 0.45;
+
+/// Mark the displayed moment on a drawn graph: a full-height
+/// line there, and everything to its right dimmed because it had not happened
+/// yet. Works on the finished cells, so every painter in the app shares it.
+pub fn mark_moment(buf: &mut Buffer, area: Rect, cursor: Cursor) {
+    let Cursor { col, mark, .. } = cursor;
+    if col >= area.width as usize {
+        return;
+    }
+    let plain = plain();
+    for y in area.top()..area.bottom() {
+        for x in area.left() + col as u16..area.right() {
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            if x == area.left() + col as u16 {
+                cell.set_char(mark);
+                cell.set_style(
+                    Style::default()
+                        .fg(p::cursor())
+                        .add_modifier(Modifier::BOLD),
+                );
+            } else if plain {
+                cell.set_style(Style::default().add_modifier(Modifier::DIM));
+            } else if cell.symbol() != " " {
+                cell.fg = fade_color(cell.fg, p::bg(), AFTER_ALPHA);
+            }
+        }
     }
 }
 
@@ -96,7 +238,9 @@ pub const BRAILLE_BIT: [[u8; 4]; 2] = [
 ];
 pub const BRAILLE_BASE: u32 = 0x2800;
 
-/// Render `samples` (each clamped to `0..=1`) into `area` using `style`.
+/// Render `samples` (each clamped to `0..=1`, the whole series, oldest first)
+/// into `area` using `style`. A NaN sample is one that wasn't reported and
+/// leaves its column blank.
 pub fn render(
     f: &mut Frame,
     area: Rect,
@@ -105,15 +249,38 @@ pub fn render(
     color: Color,
     opts: GraphOpts,
 ) {
+    let win = Window::new(
+        samples.len(),
+        area.width as usize,
+        opts.back,
+        style.per_cell(),
+    );
+    render_shown(f, area, win.slice(samples), &win, style, color, opts);
+}
+
+/// [`render`] for a series already cut to `win`, such as the ones
+/// `History::proc_series` builds.
+pub fn render_shown(
+    f: &mut Frame,
+    area: Rect,
+    shown: &[f32],
+    win: &Window,
+    style: GraphStyle,
+    color: Color,
+    opts: GraphOpts,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    if opts.fade && area.width >= GRID_MIN_W && area.height >= GRID_MIN_H {
+    if opts.fade && !plain() && area.width >= GRID_MIN_W && area.height >= GRID_MIN_H {
         render_grid(f.buffer_mut(), area);
     }
     match style {
-        GraphStyle::Bars => render_bars(f.buffer_mut(), area, samples, color, opts),
-        GraphStyle::Dots => render_dots(f.buffer_mut(), area, samples, color, opts),
+        GraphStyle::Bars => render_bars(f.buffer_mut(), area, shown, color, opts),
+        GraphStyle::Dots => render_dots(f.buffer_mut(), area, shown, color, opts),
+    }
+    if let Some(cursor) = win.cursor {
+        mark_moment(f.buffer_mut(), area, cursor);
     }
 }
 
@@ -152,24 +319,29 @@ fn render_bars(buf: &mut Buffer, area: Rect, samples: &[f32], base: Color, opts:
         }
     }
 
-    // When fade is off this matches the original implementation exactly:
-    // every cell in a column gets the same glyph & color, tiled vertically.
     for (i, &v) in slice.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
         let v = v.clamp(0.0, 1.0);
-        let idx = ((v * 7.0).round() as usize).min(7);
-        let glyph = BLOCK_GLYPHS[idx];
-        let color = if opts.fade {
-            let alpha = MIN_FADE_ALPHA + (1.0 - MIN_FADE_ALPHA) * (i as f32 / n_minus_1);
-            fade_color(base, p::bg(), alpha)
-        } else {
-            base
-        };
+        let ink = column_style(base, i as f32 / n_minus_1, opts, plain());
         let x_offset = cell_w.saturating_sub(n) + i;
         let x = area.x + x_offset as u16;
+        // Eighth-rows of fill, stacked bottom-up, so a taller tile reads more
+        // finely. A reported sample always shows at least the baseline.
+        let eighths = if cell_h == 1 {
+            (v * 7.0).round() as usize + 1
+        } else {
+            ((v * (cell_h * 8) as f32).round() as usize).max(1)
+        };
         for cy in 0..cell_h {
+            let fill = eighths.saturating_sub((cell_h - 1 - cy) * 8).min(8);
+            if fill == 0 {
+                continue;
+            }
             if let Some(cell) = buf.cell_mut((x, area.y + cy as u16)) {
-                cell.set_char(glyph);
-                cell.set_style(Style::default().fg(color).bg(p::bg()));
+                cell.set_char(BLOCK_GLYPHS[fill - 1]);
+                cell.set_style(ink);
             }
         }
     }
@@ -183,7 +355,7 @@ fn render_dots(buf: &mut Buffer, area: Rect, samples: &[f32], color: Color, opts
     }
     let pix_h = cell_h * 4;
 
-    let take = cell_w;
+    let take = cell_w * 2;
     let slice: &[f32] = if samples.len() > take {
         &samples[samples.len() - take..]
     } else {
@@ -206,23 +378,25 @@ fn render_dots(buf: &mut Buffer, area: Rect, samples: &[f32], color: Color, opts
     }
 
     let mut masks = vec![vec![0u8; cell_w]; cell_h];
+    let n = slice.len();
+    // Right-aligned like the bars, so "now" is the right edge from the start.
+    let pad = cell_w * 2 - n;
 
     for (i, &v) in slice.iter().enumerate() {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.0 {
+        if v.is_nan() {
             continue;
         }
+        let v = v.clamp(0.0, 1.0);
         let top_pixel_from_bottom = ((v * (pix_h as f32 - 1.0)).round() as usize).min(pix_h - 1);
         for fill in 0..=top_pixel_from_bottom {
             let pix_y_from_top = (pix_h - 1) - fill;
             let cell_y = pix_y_from_top / 4;
             let row_in_cell = pix_y_from_top % 4;
-            masks[cell_y][i] |= 1 << BRAILLE_BIT[0][row_in_cell];
-            masks[cell_y][i] |= 1 << BRAILLE_BIT[1][row_in_cell];
+            let slot = pad + i;
+            masks[cell_y][slot / 2] |= 1 << BRAILLE_BIT[slot % 2][row_in_cell];
         }
     }
 
-    let n = slice.len();
     let n_minus_1 = n.saturating_sub(1).max(1) as f32;
 
     for (y, row) in masks.iter().enumerate() {
@@ -230,22 +404,42 @@ fn render_dots(buf: &mut Buffer, area: Rect, samples: &[f32], color: Color, opts
             if mask == 0 {
                 continue;
             }
-            let cell_color = if opts.fade {
-                let alpha = MIN_FADE_ALPHA + (1.0 - MIN_FADE_ALPHA) * (x as f32 / n_minus_1);
-                fade_color(color, p::bg(), alpha)
-            } else {
-                color
-            };
+            let age = ((x * 2 + 1).saturating_sub(pad) as f32 / n_minus_1).min(1.0);
             let ch = char::from_u32(BRAILLE_BASE | mask as u32).unwrap_or(' ');
             if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + y as u16)) {
                 cell.set_char(ch);
-                cell.set_style(Style::default().fg(cell_color).bg(p::bg()));
+                cell.set_style(column_style(color, age, opts, plain()));
             }
         }
     }
 }
 
 // ── fade + grid helpers ─────────────────────────────────────────────────────
+
+/// Whether the theme only allows the terminal's own palette.
+fn plain() -> bool {
+    theme::active().name == "terminal"
+}
+
+/// Style of one graph column. `at` runs from 0 at the oldest column to 1 at
+/// the newest.
+///
+/// The `terminal` theme can't blend colors, so its fade is the one step it
+/// has: the older half is dim. While looking back, dim already means "after
+/// the displayed moment", so the fade gives way to that.
+fn column_style(base: Color, at: f32, opts: GraphOpts, plain: bool) -> Style {
+    let style = Style::default().fg(base).bg(p::bg());
+    if !opts.fade {
+        style
+    } else if !plain {
+        let alpha = MIN_FADE_ALPHA + (1.0 - MIN_FADE_ALPHA) * at;
+        style.fg(fade_color_inner(base, p::bg(), alpha, false))
+    } else if at < 0.5 && opts.back == 0 {
+        style.add_modifier(Modifier::DIM)
+    } else {
+        style
+    }
+}
 
 /// Linear-interpolate from `bg` toward `base` at fraction `alpha`. Uses RGB
 /// interpolation; ANSI named colors are resolved via a standard xterm
@@ -339,14 +533,7 @@ pub fn fade_spans_fg<'a>(spans: Vec<Span<'a>>, bg: Color, alpha: f32) -> Vec<Spa
 /// Faint dot grid behind the chart. Renders before the data so any data
 /// cell overwrites a grid cell; the empty regions show the grid through.
 fn render_grid(buf: &mut Buffer, area: Rect) {
-    // The grid's base is a fixed grey, so it would survive `fade_color`'s
-    // terminal-theme passthrough as raw RGB. Use the palette's own chrome
-    // slot instead, which is where something this quiet belongs anyway.
-    let grid_color = if theme::active().name == "terminal" {
-        p::border()
-    } else {
-        fade_color(Color::Rgb(150, 150, 150), p::bg(), 0.20)
-    };
+    let grid_color = fade_color(Color::Rgb(150, 150, 150), p::bg(), 0.20);
     let cell_w = area.width as usize;
     let cell_h = area.height as usize;
     let v_step = (cell_w / 4).max(2);
@@ -395,7 +582,7 @@ mod tests {
         render_dots(
             &mut buf,
             area,
-            &[1.0, 0.5, 0.25, 0.0],
+            &[1.0, 1.0, 0.5, 0.5, 0.25, 0.25, 0.0, 0.0],
             Color::White,
             GraphOpts::default(),
         );
@@ -419,6 +606,107 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(zero_top, ' ');
+    }
+
+    fn col(buf: &Buffer, x: u16, h: u16) -> String {
+        (0..h).map(|y| buf.cell((x, y)).unwrap().symbol()).collect()
+    }
+
+    #[test]
+    fn bars_stack_to_the_height_of_the_tile() {
+        let area = Rect::new(0, 0, 4, 2);
+        let mut buf = Buffer::empty(area);
+        render_bars(
+            &mut buf,
+            area,
+            &[0.0, 0.25, 0.75, 1.0],
+            Color::White,
+            GraphOpts::default(),
+        );
+        // Quiet samples keep a baseline; the top row only fills above half.
+        assert_eq!(col(&buf, 0, 2), " ▁");
+        assert_eq!(col(&buf, 1, 2), " ▄");
+        assert_eq!(col(&buf, 2, 2), "▄█");
+        assert_eq!(col(&buf, 3, 2), "██");
+    }
+
+    #[test]
+    fn both_styles_right_align_and_leave_unreported_samples_blank() {
+        let area = Rect::new(0, 0, 5, 1);
+        type Paint = fn(&mut Buffer, Rect, &[f32], Color, GraphOpts);
+        let bars = &[1.0, f32::NAN, 1.0][..];
+        let dots = &[1.0, 1.0, f32::NAN, f32::NAN, 1.0, 1.0][..];
+        for (paint, samples) in [(render_bars as Paint, bars), (render_dots, dots)] {
+            let mut buf = Buffer::empty(area);
+            paint(&mut buf, area, samples, Color::White, GraphOpts::default());
+            let blank: Vec<bool> = (0..5)
+                .map(|x| buf.cell((x, 0u16)).unwrap().symbol() == " ")
+                .collect();
+            assert_eq!(blank, [true, true, false, true, false]);
+        }
+    }
+
+    #[test]
+    fn a_live_window_ends_at_the_newest_sample_and_has_no_cursor() {
+        let w = Window::new(200, 50, 0, 1);
+        assert_eq!((w.start, w.end, w.pad, w.cursor), (150, 200, 0, None));
+        let w = Window::new(10, 50, 0, 1);
+        assert_eq!((w.start, w.end, w.pad, w.cursor), (0, 10, 40, None));
+        // Two samples to a cell: the same width shows twice as many.
+        let w = Window::new(200, 50, 0, 2);
+        assert_eq!((w.start, w.end, w.pad, w.cursor), (100, 200, 0, None));
+    }
+
+    #[test]
+    fn the_cursor_always_falls_on_the_displayed_sample() {
+        for per in [1usize, 2] {
+            for len in [1usize, 2, 10, 49, 50, 51, 200] {
+                for width in [1usize, 2, 7, 50] {
+                    for back in 1..len {
+                        let w = Window::new(len, width, back, per);
+                        let c = w.cursor.expect("scrubbed windows have a cursor");
+                        let what = format!("len {len} width {width} back {back}: {w:?}");
+                        assert_eq!(c.sample, len - 1 - back, "{what}");
+                        assert!(c.col < width, "{what}");
+                        assert_eq!(w.col(c.sample), Some(c.col), "{what}");
+                        let there = w.sample_at(c.col).expect("a sample");
+                        assert!((c.sample..c.sample + per).contains(&there), "{what}");
+                        assert_eq!(w.pad + (w.end - w.start), width * per);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_reaches_the_oldest_sample() {
+        for per in [1, 2] {
+            let w = Window::new(200, 50, 199, per);
+            assert_eq!((w.start, w.cursor.unwrap().col), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_sample_in_dots_is_one_dot_wide() {
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buf = Buffer::empty(area);
+        // Three samples: the first of the four slots stays empty.
+        let samples = [1.0, 0.0, 1.0];
+        render_dots(&mut buf, area, &samples, Color::White, GraphOpts::default());
+        let bits = |x: u16| buf[(x, 0)].symbol().chars().next().unwrap() as u32 - BRAILLE_BASE;
+        assert_eq!(bits(0), 0b1011_1000, "right half full, left half empty");
+        assert_eq!(
+            bits(1),
+            0b0100_0000 | 0b1011_1000,
+            "a baseline dot, then full"
+        );
+    }
+
+    #[test]
+    fn the_marker_is_as_wide_as_a_sample() {
+        let mark = |back, per| Window::new(20, 10, back, per).cursor.unwrap().mark;
+        assert_eq!((mark(1, 2), mark(2, 2)), ('\u{258c}', '\u{2590}'));
+        assert_eq!(mark(1, 1), '\u{2503}');
     }
 
     #[test]
@@ -447,6 +735,18 @@ mod tests {
             fade_color_inner(Color::Rgb(200, 100, 50), Color::Rgb(0, 0, 0), 0.5, false),
             Color::Rgb(..)
         ));
+    }
+
+    #[test]
+    fn fade_under_the_terminal_theme_dims_the_older_half() {
+        let fade = |back| GraphOpts { fade: true, back };
+        let old = column_style(Color::Green, 0.2, fade(0), true);
+        assert_eq!(old.fg, Some(Color::Green));
+        assert!(old.add_modifier.contains(Modifier::DIM));
+        let new = column_style(Color::Green, 0.8, fade(0), true);
+        assert!(!new.add_modifier.contains(Modifier::DIM));
+        let looking_back = column_style(Color::Green, 0.2, fade(9), true);
+        assert!(!looking_back.add_modifier.contains(Modifier::DIM));
     }
 
     #[test]
@@ -492,7 +792,10 @@ mod tests {
             area,
             &samples,
             Color::Rgb(200, 100, 50),
-            GraphOpts { fade: true },
+            GraphOpts {
+                fade: true,
+                ..Default::default()
+            },
         );
         let left_fg = buf.cell((0u16, 0u16)).unwrap().fg;
         let right_fg = buf.cell((7u16, 0u16)).unwrap().fg;

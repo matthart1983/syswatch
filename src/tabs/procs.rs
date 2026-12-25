@@ -1,58 +1,756 @@
+//! Processes, grouped by program or one per row, at the displayed moment.
+
+use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
+
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    layout::{Constraint, Layout, Rect},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
 };
 
 use crate::app::{App, ProcSort, Snapshot};
-use crate::collect::ProcTick;
+use crate::collect::{ProcTick, QuickSet};
+use crate::programs::{self, Program, Unlisted};
+use crate::ui::mouse::Hit;
 use crate::ui::{
+    graph,
+    kit::{self, left, right, Col},
     palette as p,
-    widgets::{human_bytes, human_rate, mem_pct, panel},
+    widgets::{human_bytes, human_rate, mem_pct},
 };
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    // The drill-in pane is toggleable (`d`); hidden, its 9 rows go to the
-    // process list (issue #13).
-    let mut constraints = vec![
-        Constraint::Length(1), // sort strip / filter input
-        Constraint::Min(0),    // process table
-    ];
-    if app.proc_show_detail {
-        constraints.push(Constraint::Length(9)); // drill-in
-    }
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
+/// What a row stands for, stable while the table re-sorts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKey {
+    Program(String),
+    Pid(u32),
+    Unlisted,
+}
 
-    draw_sort_strip(f, v[0], app, snap);
-    let view = filtered_sorted(&snap.procs, app.proc_sort, app.filter_active.as_deref());
-    let total_mem = snap.mem.total_bytes.max(1);
-    draw_table(f, v[1], app, &view, total_mem, snap.net_rates_estimated);
-    if app.proc_show_detail {
-        draw_drill_in(f, v[2], &view, app.proc_sel, total_mem);
+#[derive(Debug, Clone)]
+pub enum Row {
+    /// Several processes of one name; `ended` counts those gone since the
+    /// session began.
+    Program {
+        program: Program,
+        ended: usize,
+        open: bool,
+    },
+    Process {
+        tick: Box<ProcTick>,
+        nested: bool,
+        /// Last sample it was in, once it has ended.
+        last_seen: Option<SystemTime>,
+    },
+    Unlisted(Unlisted),
+}
+
+impl Row {
+    pub fn key(&self) -> RowKey {
+        match self {
+            Row::Program { program, .. } => RowKey::Program(program.name.clone()),
+            Row::Process { tick, .. } => RowKey::Pid(tick.pid),
+            Row::Unlisted(_) => RowKey::Unlisted,
+        }
     }
+}
+
+/// Snapshots looked through for processes that have ended. A replay can hold
+/// a day of them.
+const ENDED_WITHIN: usize = 360;
+/// Ended rows listed under a program.
+const MAX_ENDED: usize = 12;
+
+/// Processes seen earlier in the session that are gone at the displayed
+/// moment, with their last sample.
+fn ended<'a>(app: &'a App, snap: &Snapshot) -> Vec<(&'a ProcTick, SystemTime)> {
+    let mut seen: QuickSet<u32> = snap.procs.iter().map(|p| p.pid).collect();
+    let mut out = Vec::new();
+    for back in 1..=ENDED_WITHIN {
+        let Some(s) = app.history.session.nth_back(app.scrub_offset + back) else {
+            break;
+        };
+        for p in &s.procs {
+            if seen.insert(p.pid) {
+                out.push((p, s.t));
+            }
+        }
+    }
+    out
+}
+
+/// The table's rows in the order they are drawn. The key handler moves over
+/// this same list, so the cursor can't land on something that isn't there.
+pub fn rows(app: &App, snap: &Snapshot) -> Vec<Row> {
+    let filter = app.filter_active.as_deref();
+    let needle = filter.map(str::to_lowercase);
+    let matches = |t: &ProcTick| needle.as_deref().is_none_or(|n| proc_matches(t, n));
+    let live = |t: &ProcTick, nested| Row::Process {
+        tick: Box::new(t.clone()),
+        nested,
+        last_seen: None,
+    };
+
+    let sorted = filtered_sorted(&snap.procs, app.proc_sort, filter);
+    let mut out: Vec<Row> = Vec::new();
+    if app.proc_grouped {
+        let mut gone: HashMap<&str, Vec<(&ProcTick, SystemTime)>> = HashMap::new();
+        for (t, at) in ended(app, snap) {
+            if matches(t) {
+                gone.entry(t.name.as_str()).or_default().push((t, at));
+            }
+        }
+        let mut programs = programs::group(sorted.iter().copied());
+        sort_programs(&mut programs, app.proc_sort);
+        let listed: HashSet<String> = programs.iter().map(|p| p.name.clone()).collect();
+
+        // Programs that are gone altogether, if they mattered while they ran.
+        let mut past: Vec<Program> = gone
+            .iter()
+            .filter(|(name, _)| !listed.contains(**name))
+            .map(|(name, list)| (name, programs::group(list.iter().map(|(t, _)| *t))))
+            .filter_map(|(_, mut g)| g.pop())
+            .filter(|g| g.cpu_pct >= 10.0 || g.mem >= 100 << 20)
+            .collect();
+        sort_programs(&mut past, app.proc_sort);
+        past.truncate(MAX_ENDED);
+        for g in &mut past {
+            // It uses nothing now; the history column tells the rest.
+            *g = Program {
+                name: std::mem::take(&mut g.name),
+                user: g.user.take(),
+                started: g.started,
+                ..Default::default()
+            };
+        }
+
+        for g in programs.into_iter().chain(past) {
+            let mut dead = gone.remove(g.name.as_str()).unwrap_or_default();
+            if g.pids.len() == 1 && dead.is_empty() {
+                out.extend(
+                    sorted
+                        .iter()
+                        .find(|t| t.pid == g.pids[0])
+                        .map(|t| live(t, false)),
+                );
+                continue;
+            }
+            let open = app.proc_open.contains(&g.name);
+            let pids: HashSet<u32> = g.pids.iter().copied().collect();
+            out.push(Row::Program {
+                program: g,
+                ended: dead.len(),
+                open,
+            });
+            if open {
+                out.extend(
+                    sorted
+                        .iter()
+                        .filter(|t| pids.contains(&t.pid))
+                        .map(|t| live(t, true)),
+                );
+                dead.sort_by_key(|(t, at)| std::cmp::Reverse((*at, t.pid)));
+                out.extend(
+                    dead.into_iter()
+                        .take(MAX_ENDED)
+                        .map(|(t, at)| Row::Process {
+                            tick: Box::new(t.clone()),
+                            nested: true,
+                            last_seen: Some(at),
+                        }),
+                );
+            }
+        }
+    } else {
+        out.extend(sorted.iter().map(|t| live(t, false)));
+    }
+
+    if filter.is_none() && app.proc_sort == ProcSort::Cpu {
+        if let Some(u) = programs::unlisted(snap) {
+            // In rank, but only between top-level rows.
+            let at = out
+                .iter()
+                .position(|r| match r {
+                    Row::Program { program, .. } => program.cpu_pct < u.cpu_pct,
+                    Row::Process { tick, nested, .. } => !nested && tick.cpu_pct < u.cpu_pct,
+                    Row::Unlisted(_) => false,
+                })
+                .unwrap_or(out.len());
+            out.insert(at, Row::Unlisted(u));
+        }
+    }
+    out
+}
+
+/// The row the cursor is on: the chosen process or program wherever it has
+/// moved to, and the program of a process that has been folded away.
+pub fn selected(app: &App, rows: &[Row]) -> usize {
+    let last = rows.len().saturating_sub(1);
+    let Some(key) = &app.proc_key else {
+        return app.proc_sel.min(last);
+    };
+    rows.iter()
+        .position(|r| r.key() == *key)
+        .or_else(|| {
+            rows.iter().position(|r| match (r, key) {
+                (Row::Program { program, .. }, RowKey::Pid(pid)) => program.pids.contains(pid),
+                (Row::Process { tick, nested, .. }, RowKey::Program(name)) => {
+                    !nested && tick.name == *name
+                }
+                _ => false,
+            })
+        })
+        .unwrap_or(app.proc_sel.min(last))
+}
+
+fn sort_programs(list: &mut [Program], key: ProcSort) {
+    let io = |p: &Program| p.io_read + p.io_write;
+    let net = |p: &Program| p.net_rx.unwrap_or(0.0) + p.net_tx.unwrap_or(0.0);
+    match key {
+        // `group` already ranks by cpu, then memory.
+        ProcSort::Cpu => {}
+        ProcSort::Rss => list.sort_by_key(|p| std::cmp::Reverse(p.mem)),
+        ProcSort::Io => list.sort_by(|a, b| io(b).total_cmp(&io(a))),
+        ProcSort::Start => list.sort_by_key(|p| std::cmp::Reverse(p.started)),
+        ProcSort::Name => list.sort_by_key(|p| p.name.to_lowercase()),
+        ProcSort::Gpu => list.sort_by(|a, b| {
+            b.gpu_pct
+                .unwrap_or(0.0)
+                .total_cmp(&a.gpu_pct.unwrap_or(0.0))
+        }),
+        ProcSort::Net => list.sort_by(|a, b| net(b).total_cmp(&net(a))),
+    }
+}
+
+pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    let rows = rows(app, snap);
+    let sel = selected(app, &rows);
+    // The detail pane gives way on a short terminal, and `d` hides it
+    // (issue #13).
+    let detail = if app.proc_show_detail && area.height >= 24 {
+        9
+    } else {
+        0
+    };
+    let [table, below] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(detail)]).areas(area);
+    draw_table(f, table, app, snap, &rows, sel);
+    if detail > 0 {
+        draw_detail(f, below, app, snap, rows.get(sel));
+    }
+}
+
+const NAME_W: u16 = 24;
+
+/// Columns in the order they are given up when the terminal is narrow:
+/// program, CPU and memory always stay (issue #11 was a header that drifted
+/// from its cells, so both come from this one list).
+struct Columns {
+    before: Vec<Col>,
+    after: Vec<Col>,
+    user: bool,
+    disk: bool,
+    net: bool,
+    gpu: bool,
+    spark: u16,
+    command: bool,
+}
+
+impl Columns {
+    fn new(width: u16, snap: &Snapshot) -> Self {
+        let has_net = snap.procs.iter().any(|p| p.net_rx_rate.is_some());
+        let has_gpu = snap
+            .procs
+            .iter()
+            .any(|p| p.gpu_pct.is_some() || p.gpu_mem_bytes.is_some());
+        // The marker column, name, pid, cpu, memory and a history worth having.
+        let mut room = width as i32 - 2 - (NAME_W as i32 + 2) - 9 - 8 - 11 - 16;
+        let mut take = |w: i32, want: bool| {
+            let ok = want && room >= w;
+            if ok {
+                room -= w;
+            }
+            ok
+        };
+        let disk = take(11, true);
+        let user = take(12, true);
+        let gpu = take(7, has_gpu);
+        let net = take(11, has_net);
+        let command = take(24, true);
+        let mut before = vec![left("PROGRAM", NAME_W), right("PID", 7)];
+        if user {
+            before.push(left("USER", 10));
+        }
+        before.push(right("CPU%", 6));
+        let mut after = vec![right("MEMORY", 9)];
+        if disk {
+            after.push(right("DISK/s", 9));
+        }
+        if net {
+            // `~` marks the connection-count estimate; measured rates
+            // (nettop on macOS) render unmarked.
+            after.push(right(
+                if snap.net_rates_estimated {
+                    "~NET/s"
+                } else {
+                    "NET/s"
+                },
+                9,
+            ));
+        }
+        if gpu {
+            after.push(right("GPU%", 5));
+        }
+        let rest = (width as i32 - 2 - kit::width(&before) as i32 - kit::width(&after) as i32)
+            .max(0) as u16;
+        let spark = if command {
+            (rest * 3 / 5).min(120)
+        } else {
+            rest
+        };
+        Self {
+            before,
+            after,
+            user,
+            disk,
+            net,
+            gpu,
+            spark: spark.saturating_sub(2),
+            command,
+        }
+    }
+}
+
+fn draw_table(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, rows: &[Row], sel: usize) {
+    let shown = rows
+        .iter()
+        .filter(|r| !matches!(r, Row::Unlisted(_)))
+        .count();
+    let mut note = match app.filter_active.as_deref() {
+        Some(text) => format!(
+            "{} of {}   filter \"{text}\"",
+            filtered_sorted(&snap.procs, app.proc_sort, Some(text)).len(),
+            snap.procs.len()
+        ),
+        None => format!("{}", snap.procs.len()),
+    };
+    if app.proc_grouped {
+        note += &format!(" in {shown} rows");
+    }
+    note += &format!("   sort {} \u{25bc}", app.proc_sort.label());
+    let inner = kit::boxed(f, area, "processes", &note);
+    let mut y = inner.y;
+    let end = inner.right();
+    if app.filter_input {
+        f.render_widget(
+            Paragraph::new(crate::ui::widgets::filter_input_line(&app.filter_buf)),
+            Rect {
+                y,
+                height: 1,
+                ..inner
+            },
+        );
+        y += 1;
+    }
+    if y >= inner.bottom() {
+        return;
+    }
+
+    let cols = Columns::new(inner.width, snap);
+    let x0 = inner.x + 2;
+    let sx = kit::head(f, x0, y, end, &cols.before);
+    kit::put(f, sx, y, end, "CPU HISTORY", kit::muted());
+    let ax = sx + cols.spark + 2;
+    let cx = kit::head(f, ax, y, end, &cols.after);
+    if cols.command {
+        kit::put(f, cx, y, end, "COMMAND", kit::muted());
+    }
+    y += 1;
+
+    let win = app.session_window(cols.spark);
+    let visible = inner.bottom().saturating_sub(y) as usize;
+    let first = sel.saturating_sub(visible.saturating_sub(1));
+    let on_screen = || rows.iter().enumerate().skip(first).take(visible);
+    let mut names: QuickSet<&str> = QuickSet::default();
+    let mut pids: QuickSet<u32> = QuickSet::default();
+    for (_, r) in on_screen() {
+        match r {
+            Row::Program { program, .. } => {
+                names.insert(&program.name);
+            }
+            Row::Process { tick, .. } => {
+                pids.insert(tick.pid);
+            }
+            Row::Unlisted(_) => {}
+        }
+    }
+    let cpu = |p: &ProcTick| p.cpu_pct;
+    let by_name = app
+        .history
+        .proc_series(&win, |p| names.get(p.name.as_str()).copied(), cpu);
+    let by_pid = app
+        .history
+        .proc_series(&win, |p| pids.get(&p.pid).copied(), cpu);
+    let series = |r: &Row| match r {
+        Row::Program { program, .. } => by_name.get(program.name.as_str()),
+        Row::Process { tick, .. } => by_pid.get(&tick.pid),
+        Row::Unlisted(_) => None,
+    };
+    let top = kit::top_of(on_screen().filter_map(|(_, r)| series(r)), 100.0);
+
+    for (i, r) in on_screen() {
+        app.hits.add(
+            Rect {
+                y,
+                height: 1,
+                ..inner
+            },
+            Hit::Proc(i),
+        );
+        if i == sel {
+            kit::select(
+                f,
+                Rect {
+                    height: 1,
+                    y,
+                    ..inner
+                },
+                y,
+            );
+        }
+        if let Row::Unlisted(u) = r {
+            let x = kit::put(f, x0, y, end, u.label, kit::muted());
+            let cpu_end = sx - 2;
+            kit::put_right(
+                f,
+                x + 1,
+                y,
+                cpu_end,
+                &format!("{:.0}", u.cpu_pct),
+                kit::plain().fg(p::status_warn()),
+            );
+            kit::put(f, sx, y, end, &u.detail, kit::muted());
+            y += 1;
+            continue;
+        }
+        draw_row(f, inner, x0, y, app, r, &cols);
+        kit::spark(
+            f,
+            app,
+            Rect::new(sx, y, cols.spark, 1),
+            series(r),
+            &win,
+            top,
+            p::brand(),
+        );
+        y += 1;
+    }
+}
+
+fn draw_row(f: &mut Frame, inner: Rect, x0: u16, y: u16, app: &App, r: &Row, cols: &Columns) {
+    let end = inner.right();
+    // One set of figures for a program and a process.
+    let (name, id, g, last_seen, command) = match r {
+        Row::Unlisted(_) => return,
+        Row::Program {
+            program,
+            ended,
+            open,
+        } => {
+            let mark = if *open { "\u{25be}" } else { "\u{25b8}" };
+            kit::put(f, inner.x, y, end, mark, Style::default().fg(p::key_hint()));
+            let count = program.pids.len();
+            let command = match (count, *ended) {
+                (0, e) => format!("ended, {e} seen"),
+                (n, 0) => format!("{n} processes"),
+                (n, e) => format!("{n} running, {e} ended"),
+            };
+            let id = if count == 0 {
+                String::new()
+            } else {
+                format!("\u{d7}{count}")
+            };
+            (program.name.clone(), id, program.clone(), None, command)
+        }
+        Row::Process {
+            tick,
+            nested,
+            last_seen,
+        } => {
+            let g = programs::group([&**tick]).remove(0);
+            let name = if *nested {
+                format!("  {}", tick.name)
+            } else {
+                tick.name.clone()
+            };
+            let command = match last_seen {
+                Some(at) => format!("last seen {}", kit::clock(*at)),
+                None if tick.cmd.is_empty() => tick.name.clone(),
+                None => tick.cmd.clone(),
+            };
+            (name, tick.pid.to_string(), g, *last_seen, command)
+        }
+    };
+    let gone = last_seen.is_some() || g.pids.is_empty();
+    let dim = |s: Style| if gone { s.fg(p::text_muted()) } else { s };
+    let cpu_style = match r {
+        Row::Process { tick, .. } if tick.state == 'Z' => kit::plain().fg(p::status_error()),
+        _ if g.cpu_pct >= 90.0 => kit::plain().fg(p::status_warn()),
+        _ => kit::plain(),
+    };
+    let cpu = match r {
+        _ if gone => "ended".to_string(),
+        Row::Process { tick, .. } if tick.state == 'Z' => "zombie".into(),
+        _ => kit::cpu_or_blank(g.cpu_pct),
+    };
+    let mut v = vec![(name, dim(kit::plain())), (id, kit::muted())];
+    if cols.user {
+        v.push((
+            g.user.clone().unwrap_or_else(|| "several".into()),
+            kit::muted(),
+        ));
+    }
+    v.push((cpu, dim(cpu_style)));
+    let sx = kit::row(f, x0, y, end, &cols.before, &v);
+
+    let mem = if g.mem == 0 {
+        String::new()
+    } else {
+        human_bytes(g.mem)
+    };
+    let mut v = vec![(mem, dim(kit::plain()))];
+    let live = |v: f64| {
+        if gone {
+            String::new()
+        } else {
+            kit::rate_or_blank(v)
+        }
+    };
+    if cols.disk {
+        v.push((live(g.io_read + g.io_write).replace("/s", ""), kit::plain()));
+    }
+    if cols.net {
+        let net = g.net_rx.unwrap_or(0.0) + g.net_tx.unwrap_or(0.0);
+        v.push((live(net).replace("/s", ""), kit::plain()));
+    }
+    if cols.gpu {
+        let pct = g.gpu_pct.filter(|v| !gone && *v >= 0.5);
+        v.push((
+            pct.map(|v| format!("{v:.0}")).unwrap_or_default(),
+            kit::plain(),
+        ));
+    }
+    let cx = kit::row(f, sx + cols.spark + 2, y, end, &cols.after, &v);
+    if cols.command {
+        kit::put(f, cx, y, end, &command, kit::muted());
+    }
+    let _ = app;
+}
+
+/// What the cursor is on, in full, beside its history.
+fn draw_detail(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, row: Option<&Row>) {
+    let total_mem = snap.mem.total_bytes.max(1);
+    let (title, note, lines) = match row {
+        None => {
+            kit::boxed(f, area, "details", "");
+            return;
+        }
+        Some(Row::Unlisted(u)) => (
+            u.label.to_string(),
+            "",
+            vec![
+                kv(
+                    "cpu",
+                    format!("{:.1} cores, {}", u.cpu_pct / 100.0, u.detail),
+                    p::text_primary(),
+                ),
+                kv(
+                    "why",
+                    "The process list is read every few seconds.".into(),
+                    p::text_muted(),
+                ),
+                kv(
+                    "",
+                    "These came and went in between.".into(),
+                    p::text_muted(),
+                ),
+            ],
+        ),
+        Some(Row::Program { program, ended, .. }) => (
+            program.name.clone(),
+            "all its processes together",
+            program_lines(program, *ended),
+        ),
+        Some(Row::Process {
+            tick, last_seen, ..
+        }) => (
+            format!("{} {}", tick.name, tick.pid),
+            "stays on this process",
+            process_lines(snap, tick, *last_seen, total_mem),
+        ),
+    };
+    let inner = kit::boxed(f, area, &title, note);
+    let graph_w = if inner.width >= 110 {
+        inner.width / 2
+    } else {
+        0
+    };
+    let [text, _, right] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(if graph_w > 0 { 2 } else { 0 }),
+        Constraint::Length(graph_w),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(lines), text);
+    if graph_w == 0 {
+        return;
+    }
+    let win = app.session_window(graph_w);
+    let shown = match row {
+        Some(Row::Program { program, .. }) => {
+            let name = program.name.as_str();
+            app.history
+                .proc_series(&win, |t| (t.name == name).then_some(()), |t| t.cpu_pct)
+                .remove(&())
+        }
+        Some(Row::Process { tick, .. }) => app
+            .history
+            .proc_series(&win, |t| (t.pid == tick.pid).then_some(()), |t| t.cpu_pct)
+            .remove(&()),
+        _ => None,
+    };
+    let Some(shown) = shown else {
+        return;
+    };
+    let top = kit::top_of(std::iter::once(&shown), 100.0);
+    kit::put(f, right.x, right.y, right.right(), "cpu", kit::muted());
+    kit::put_right(
+        f,
+        right.x + 4,
+        right.y,
+        right.right(),
+        &format!("{top:.0}%"),
+        kit::muted(),
+    );
+    let plot = Rect {
+        y: right.y + 1,
+        height: right.height.saturating_sub(2),
+        ..right
+    };
+    let scaled: Vec<f32> = shown.iter().map(|v| v / top).collect();
+    app.hits.add(plot, Hit::Graph(app.history.session.len()));
+    graph::render_shown(
+        f,
+        plot,
+        &scaled,
+        &win,
+        app.graph_style,
+        p::brand(),
+        app.graph_opts(),
+    );
+    kit::clock_axis(
+        f,
+        app,
+        Rect {
+            y: plot.bottom(),
+            height: 1,
+            ..right
+        },
+        &win,
+        app.history.session.len(),
+    );
+}
+
+fn started_text(t: Option<SystemTime>) -> String {
+    match t {
+        Some(t) => {
+            let t: chrono::DateTime<chrono::Local> = t.into();
+            t.format("%Y-%m-%d %H:%M:%S").to_string()
+        }
+        None => "?".into(),
+    }
+}
+
+fn program_lines(g: &Program, ended: usize) -> Vec<Line<'static>> {
+    let mut count = format!("{} running", g.pids.len());
+    if ended > 0 {
+        count += &format!(", {ended} ended in this session");
+    }
+    let mut mem = human_bytes(g.mem);
+    if let Some(b) = g.private {
+        mem += &format!(", {} freed on exit", human_bytes(b));
+    }
+    let net = match (g.net_rx, g.net_tx) {
+        (None, None) => "\u{2014}".to_string(),
+        (rx, tx) => format!(
+            "\u{2193} {} / \u{2191} {}",
+            human_rate(rx.unwrap_or(0.0)),
+            human_rate(tx.unwrap_or(0.0))
+        ),
+    };
+    vec![
+        kv("processes", count, p::text_primary()),
+        kv("mem", mem, p::text_primary()),
+        kv(
+            "cpu",
+            format!("{:.1}% of one core", g.cpu_pct),
+            p::text_primary(),
+        ),
+        kv(
+            "io r/w",
+            format!(
+                "read {} / write {}",
+                human_rate(g.io_read),
+                human_rate(g.io_write)
+            ),
+            p::text_primary(),
+        ),
+        kv("net", net, p::text_primary()),
+        kv(
+            "newest",
+            format!("started {}", started_text(g.started)),
+            p::text_muted(),
+        ),
+        kv("", "Enter lists them".into(), p::text_muted()),
+    ]
+}
+
+/// `shell \u{203a} make \u{203a} cc`, oldest first, from the processes still there.
+fn parents(snap: &Snapshot, tick: &ProcTick) -> String {
+    let mut chain: Vec<&str> = Vec::new();
+    let mut at = tick.ppid;
+    while chain.len() < 6 {
+        let Some(p) = snap.procs.iter().find(|p| p.pid == at && at != tick.pid) else {
+            break;
+        };
+        chain.push(&p.name);
+        if p.ppid == at {
+            break;
+        }
+        at = p.ppid;
+    }
+    chain.reverse();
+    chain.join(" \u{203a} ")
 }
 
 /// Filter then sort the proc list. `filter` is a case-insensitive
 /// substring match against name / cmd / user. Public so the App key
 /// handler can use the same view to clamp `proc_sel`.
-pub(crate) fn filtered_sorted(
-    procs: &[ProcTick],
+pub(crate) fn filtered_sorted<'a>(
+    procs: impl IntoIterator<Item = &'a ProcTick>,
     key: ProcSort,
     filter: Option<&str>,
-) -> Vec<ProcTick> {
+) -> Vec<&'a ProcTick> {
     let needle = filter.map(|s| s.to_lowercase());
-    let mut out: Vec<ProcTick> = procs
-        .iter()
+    let mut out: Vec<&ProcTick> = procs
+        .into_iter()
         .filter(|p| match needle.as_deref() {
             None => true,
             Some(n) => proc_matches(p, n),
         })
-        .cloned()
         .collect();
     sort_in_place(&mut out, key);
     out
@@ -67,7 +765,7 @@ pub(crate) fn proc_matches(p: &ProcTick, needle: &str) -> bool {
         || p.user.to_lowercase().contains(needle)
 }
 
-fn sort_in_place(out: &mut [ProcTick], key: ProcSort) {
+fn sort_in_place(out: &mut [&ProcTick], key: ProcSort) {
     match key {
         ProcSort::Cpu => out.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
         ProcSort::Rss => out.sort_by(|a, b| b.mem_rss.cmp(&a.mem_rss)),
@@ -91,310 +789,25 @@ fn sort_in_place(out: &mut [ProcTick], key: ProcSort) {
     }
 }
 
-fn draw_sort_strip(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    // While typing into the filter, the strip becomes a single-line
-    // input box — no sort chips, just the prompt and a cursor.
-    if app.filter_input {
-        f.render_widget(
-            Paragraph::new(crate::ui::widgets::filter_input_line(&app.filter_buf))
-                .style(Style::default().bg(p::bg())),
-            area,
-        );
-        return;
-    }
-
-    let mut spans: Vec<Span> = Vec::new();
-    spans.push(Span::styled(" sort ", Style::default().fg(p::text_muted())));
-    for s in ProcSort::ALL.iter() {
-        let active = *s == app.proc_sort;
-        let label = format!(" {} ", s.label());
-        if active {
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(p::brand())
-                    .bg(p::selection_bg())
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled("\u{25BC} ", Style::default().fg(p::brand())));
-        } else {
-            spans.push(Span::styled(label, Style::default().fg(p::text_primary())));
-            spans.push(Span::raw(" "));
-        }
-    }
-    // Show match count when a filter is applied so the user can see
-    // how aggressive the narrowing is at a glance.
-    let count_text = if let Some(f) = app.filter_active.as_deref() {
-        let visible = filtered_sorted(&snap.procs, app.proc_sort, Some(f)).len();
-        format!(
-            "    {}/{} procs  filter: \"{}\"   / f:edit  s:sort  d:detail  ↑↓:select",
-            visible,
-            snap.procs.len(),
-            f
-        )
-    } else {
-        format!(
-            "    {} procs   / f:filter  s:sort  d:detail  ↑↓:select",
-            snap.procs.len()
-        )
-    };
-    spans.push(Span::styled(
-        count_text,
-        Style::default().fg(p::text_muted()),
-    ));
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(p::bg())),
-        area,
-    );
-}
-
-fn draw_table(
-    f: &mut Frame,
-    area: Rect,
-    app: &App,
-    procs: &[ProcTick],
+fn process_lines(
+    snap: &Snapshot,
+    p_: &ProcTick,
+    last_seen: Option<SystemTime>,
     total_mem: u64,
-    net_estimated: bool,
-) {
-    let block = panel("PROCESSES");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    // Show NET / GPU columns only when at least one proc has data —
-    // saves columns on platforms where the source isn't available.
-    let show_net = procs.iter().any(|p| p.net_rx_rate.is_some());
-    let show_gpu = procs
-        .iter()
-        .any(|p| p.gpu_pct.is_some() || p.gpu_mem_bytes.is_some());
-    let mut header_spans: Vec<Span> = vec![
-        Span::styled(format!("{:>7} ", "PID"), header_style()),
-        Span::styled(format!("{:>7} ", "PPID"), header_style()),
-        Span::styled(format!("{:<14} ", "USER"), header_style()),
-        // Width 5 to match the `{:>5.1}` data cells below — a width-6 header
-        // here drifted every column after USER one cell right (issue #11).
-        Span::styled(format!("{:>5} ", "%CPU"), header_style()),
-        // Inline CPU-usage history, btop-style (issue #10).
-        Span::styled(format!("{:<8} ", "CPU HIST"), header_style()),
-        Span::styled(format!("{:>5} ", "%MEM"), header_style()),
-    ];
-    // VIRT only when neither extras are shown — keeps the row from
-    // sprawling past 120 cols when both NET and GPU are populated.
-    if !show_net && !show_gpu {
-        header_spans.push(Span::styled(format!("{:>9} ", "VIRT"), header_style()));
-    }
-    header_spans.push(Span::styled(format!("{:<5} ", "STATE"), header_style()));
-    header_spans.push(Span::styled(format!("{:>10} ", "R/s"), header_style()));
-    header_spans.push(Span::styled(format!("{:>10} ", "W/s"), header_style()));
-    if show_net {
-        // `~` marks the connection-count estimate; measured rates
-        // (nettop on macOS) render unmarked.
-        let (rx_h, tx_h) = if net_estimated {
-            ("~NET ↓/s", "~NET ↑/s")
-        } else {
-            ("NET ↓/s", "NET ↑/s")
-        };
-        header_spans.push(Span::styled(format!("{:>10} ", rx_h), header_style()));
-        header_spans.push(Span::styled(format!("{:>10} ", tx_h), header_style()));
-    }
-    if show_gpu {
-        header_spans.push(Span::styled(format!("{:>5} ", "%GPU"), header_style()));
-        header_spans.push(Span::styled(format!("{:>9} ", "GPU MEM"), header_style()));
-    }
-    header_spans.push(Span::styled("COMMAND", header_style()));
-    let header = Line::from(header_spans);
-
-    let take = inner.height.saturating_sub(1) as usize;
-    let sel_clamped = app.proc_sel.min(procs.len().saturating_sub(1));
-    // Scroll: keep selection visible.
-    let start = sel_clamped.saturating_sub(take.saturating_sub(1));
-    let end = (start + take).min(procs.len());
-
-    let mut lines = vec![header];
-    let rendered_rows = procs[start..end].iter().count();
-    for (i, proc_) in procs[start..end].iter().enumerate() {
-        let abs = start + i;
-        let selected = abs == sel_clamped;
-        let row_alpha = if app.user_config.graph_fade && !selected {
-            crate::ui::graph::row_fade_alpha(i, rendered_rows)
-        } else {
-            1.0
-        };
-        let row_bg = if selected { p::selection_bg() } else { p::bg() };
-        let dot_color = if proc_.cpu_pct >= 30.0 {
-            p::status_warn()
-        } else if matches!(proc_.state, 'R') {
-            p::status_good()
-        } else if matches!(proc_.state, 'Z') {
-            p::status_error()
-        } else {
-            p::border()
-        };
-        let cpu_color = if proc_.cpu_pct >= 30.0 {
-            p::status_warn()
-        } else {
-            p::text_primary()
-        };
-        let state_color = match proc_.state {
-            'R' => p::status_good(),
-            'S' | 'I' => p::text_primary(),
-            'Z' => p::status_error(),
-            _ => p::text_muted(),
-        };
-        let mut spans: Vec<Span> = vec![
-            Span::styled(
-                format!("{:>7} ", proc_.pid),
-                Style::default().fg(p::text_primary()).bg(row_bg),
-            ),
-            Span::styled(
-                format!("{:>7} ", proc_.ppid),
-                Style::default().fg(p::text_muted()).bg(row_bg),
-            ),
-            Span::styled(
-                format!("{:<14.14} ", proc_.user),
-                Style::default().fg(p::text_muted()).bg(row_bg),
-            ),
-            Span::styled(
-                format!("{:>5.1} ", proc_.cpu_pct),
-                Style::default().fg(cpu_color).bg(row_bg),
-            ),
-            Span::styled(
-                format!("{} ", cpu_spark(app, proc_.pid)),
-                Style::default().fg(p::brand()).bg(row_bg),
-            ),
-            Span::styled(
-                format!("{:>5.1} ", mem_pct(proc_.mem_rss, total_mem)),
-                Style::default().fg(p::text_primary()).bg(row_bg),
-            ),
-        ];
-        // VIRT only when neither extras are shown.
-        if !show_net && !show_gpu {
-            spans.push(Span::styled(
-                format!("{:>9} ", human_bytes(proc_.mem_virt)),
-                Style::default().fg(p::text_muted()).bg(row_bg),
-            ));
-        }
-        spans.push(Span::styled(
-            format!(" {:<4} ", proc_.state),
-            Style::default()
-                .fg(state_color)
-                .bg(row_bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-        for rate in [proc_.io_read_rate, proc_.io_write_rate] {
-            spans.push(Span::styled(
-                format!("{:>10} ", human_rate(rate)),
-                Style::default()
-                    .fg(if rate > 0.0 {
-                        p::brand()
-                    } else {
-                        p::text_muted()
-                    })
-                    .bg(row_bg),
-            ));
-        }
-        if show_net {
-            let rx = proc_.net_rx_rate.unwrap_or(0.0);
-            let tx = proc_.net_tx_rate.unwrap_or(0.0);
-            spans.push(Span::styled(
-                format!("{:>10} ", human_rate(rx)),
-                Style::default()
-                    .fg(if rx > 0.0 {
-                        p::status_good()
-                    } else {
-                        p::text_muted()
-                    })
-                    .bg(row_bg),
-            ));
-            spans.push(Span::styled(
-                format!("{:>10} ", human_rate(tx)),
-                Style::default()
-                    .fg(if tx > 0.0 {
-                        p::tx_rate()
-                    } else {
-                        p::text_muted()
-                    })
-                    .bg(row_bg),
-            ));
-        }
-        if show_gpu {
-            let pct = proc_.gpu_pct.unwrap_or(0.0);
-            spans.push(Span::styled(
-                format!("{:>4.0}% ", pct),
-                Style::default()
-                    .fg(if pct >= 30.0 {
-                        p::status_warn()
-                    } else if pct > 0.0 {
-                        p::brand()
-                    } else {
-                        p::text_muted()
-                    })
-                    .bg(row_bg),
-            ));
-            let mem_str = match proc_.gpu_mem_bytes {
-                Some(b) if b > 0 => human_bytes(b),
-                _ => "—".into(),
-            };
-            spans.push(Span::styled(
-                format!("{:>9} ", mem_str),
-                Style::default()
-                    .fg(if proc_.gpu_mem_bytes.is_some() {
-                        p::brand()
-                    } else {
-                        p::text_muted()
-                    })
-                    .bg(row_bg),
-            ));
-        }
-        spans.push(Span::styled(
-            proc_.name.clone(),
-            Style::default().fg(p::text_primary()).bg(row_bg),
-        ));
-        // Trailing fill to extend the SEL_BG band across the row.
-        spans.push(Span::styled(
-            fill(inner.width as usize, &proc_.name, show_net, show_gpu),
-            Style::default().bg(row_bg),
-        ));
-        let _ = dot_color;
-        let spans = if (row_alpha - 1.0).abs() < f32::EPSILON {
-            spans
-        } else {
-            crate::ui::graph::fade_spans_fg(spans, p::bg(), row_alpha)
-        };
-        lines.push(Line::from(spans));
-    }
-
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        inner,
-    );
-}
-
-fn draw_drill_in(f: &mut Frame, area: Rect, procs: &[ProcTick], sel: usize, total_mem: u64) {
-    let Some(p_) = procs.get(sel.min(procs.len().saturating_sub(1))) else {
-        let block = panel("DRILL-IN");
-        f.render_widget(block, area);
-        return;
-    };
-    let block = panel(&format!("{}  pid {}  -  drill-in", p_.name, p_.pid));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
+) -> Vec<Line<'static>> {
     let cmd = if p_.cmd.is_empty() {
         p_.name.clone()
     } else {
         p_.cmd.clone()
     };
-    let started = p_
-        .start_time
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| {
-            chrono::DateTime::<chrono::Local>::from(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(d.as_secs()),
-            )
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string()
-        })
-        .unwrap_or_else(|| "?".into());
+    let mut started = started_text(p_.start_time);
+    if let Some(at) = last_seen {
+        started += &format!("   ended, last seen {}", kit::clock(at));
+    }
+    let from = parents(snap, p_);
+    if !from.is_empty() {
+        started += &format!("   by {from}");
+    }
 
     let user_line = format!(
         "{}   ppid {}{}",
@@ -429,7 +842,7 @@ fn draw_drill_in(f: &mut Frame, area: Rect, procs: &[ProcTick], sel: usize, tota
             human_rate(tx.unwrap_or(0.0))
         ),
     };
-    let lines = vec![
+    vec![
         kv("cmd", cmd, p::text_primary()),
         kv("user", user_line, p::text_primary()),
         kv("mem", mem_line, p::text_primary()),
@@ -449,11 +862,7 @@ fn draw_drill_in(f: &mut Frame, area: Rect, procs: &[ProcTick], sel: usize, tota
         ),
         kv("net", net_line, p::text_primary()),
         kv("started", started, p::text_muted()),
-    ];
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        inner,
-    );
+    ]
 }
 
 fn kv(k: &str, v: String, val_color: ratatui::style::Color) -> Line<'static> {
@@ -467,53 +876,9 @@ fn kv(k: &str, v: String, val_color: ratatui::style::Color) -> Line<'static> {
 #[cfg(test)]
 fn sort_procs(procs: &[ProcTick], key: ProcSort) -> Vec<ProcTick> {
     filtered_sorted(procs, key, None)
-}
-
-/// Width of the `CPU HIST` column; the header and `fill()` assume it.
-const CPU_SPARK_W: usize = 8;
-
-/// 8-cell CPU-usage sparkline for `pid`, right-aligned (newest sample at the
-/// right) and left-padded with spaces while the per-pid history is still
-/// filling. Empty (all spaces) for pids with no recorded history yet — e.g.
-/// while scrubbing a past snapshot whose pids have since exited (issue #10).
-fn cpu_spark(app: &App, pid: u32) -> String {
-    let samples = app
-        .history
-        .proc_cpu_history
-        .get(&pid)
-        .map(|r| r.to_vec())
-        .unwrap_or_default();
-    spark_cell(&samples, app.graph_style)
-}
-
-/// Render the `CPU HIST` cell: exactly `CPU_SPARK_W` chars, newest sample
-/// last. History is kept `PROC_CPU_SPARK_LEN` deep for the Dense view, so
-/// only the most recent samples fit here.
-fn spark_cell(samples: &[f32], style: crate::ui::graph::GraphStyle) -> String {
-    let tail = &samples[samples.len().saturating_sub(CPU_SPARK_W)..];
-    let glyphs = crate::ui::widgets::sparkline_string(tail, style);
-    format!("{}{}", " ".repeat(CPU_SPARK_W - tail.len()), glyphs)
-}
-
-fn fill(width: usize, used: &str, show_net: bool, show_gpu: bool) -> String {
-    // Fixed: PID 7+1 + PPID 7+1 + USER 14+1 + %CPU 5+1 + CPU HIST 8+1 + %MEM 5+1
-    //        STATE 5+1 + R/s 10+1 + W/s 10+1
-    let base = 7 + 1 + 7 + 1 + 14 + 1 + 5 + 1 + 8 + 1 + 5 + 1 + 5 + 1 + 10 + 1 + 10 + 1;
-    let virt_w = if !show_net && !show_gpu { 9 + 1 } else { 0 };
-    let net_w = if show_net { 10 + 1 + 10 + 1 } else { 0 };
-    let gpu_w = if show_gpu { 5 + 1 + 9 + 1 } else { 0 };
-    let used_w = base + virt_w + net_w + gpu_w + used.chars().count();
-    if width > used_w {
-        std::iter::repeat(' ').take(width - used_w).collect()
-    } else {
-        String::new()
-    }
-}
-
-fn header_style() -> Style {
-    Style::default()
-        .fg(p::text_muted())
-        .add_modifier(Modifier::BOLD)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -539,8 +904,8 @@ mod tests {
         }
     }
 
-    fn names(v: &[ProcTick]) -> Vec<&str> {
-        v.iter().map(|p| p.name.as_str()).collect()
+    fn names<T: std::borrow::Borrow<ProcTick>>(v: &[T]) -> Vec<&str> {
+        v.iter().map(|p| p.borrow().name.as_str()).collect()
     }
 
     fn fixture() -> Vec<ProcTick> {
@@ -585,22 +950,116 @@ mod tests {
         assert_eq!(names(&s), vec!["alpha", "Bravo", "charlie", "delta"]);
     }
 
+    fn app_with(ticks: Vec<Vec<ProcTick>>) -> App {
+        let mut app = App::new(
+            crate::app::TabId::Procs,
+            crate::config::SyswatchConfig::default(),
+        );
+        for (i, procs) in ticks.into_iter().enumerate() {
+            app.ingest(Snapshot {
+                t: SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64),
+                procs: procs.into(),
+                ..Default::default()
+            });
+        }
+        app
+    }
+
+    fn named(pid: u32, name: &str, cpu: f32) -> ProcTick {
+        ProcTick {
+            pid,
+            name: name.into(),
+            cpu_pct: cpu,
+            ..Default::default()
+        }
+    }
+
+    fn keys(app: &App) -> Vec<RowKey> {
+        rows(app, app.displayed_snap().unwrap())
+            .iter()
+            .map(Row::key)
+            .collect()
+    }
+
     #[test]
-    fn spark_cell_is_header_width_for_any_history_depth() {
-        let style = crate::ui::graph::GraphStyle::Bars;
-        for n in [
-            0,
-            1,
-            CPU_SPARK_W,
-            CPU_SPARK_W + 1,
-            crate::app::PROC_CPU_SPARK_LEN,
-        ] {
-            let samples = vec![0.5; n];
-            assert_eq!(
-                spark_cell(&samples, style).chars().count(),
-                CPU_SPARK_W,
-                "{n} samples"
-            );
+    fn a_program_is_one_row_until_it_is_opened() {
+        let mut app = app_with(vec![vec![
+            named(1, "sh", 1.0),
+            named(2, "rustc", 50.0),
+            named(3, "rustc", 60.0),
+        ]]);
+        let rustc = RowKey::Program("rustc".into());
+        assert_eq!(keys(&app), vec![rustc.clone(), RowKey::Pid(1)]);
+        app.proc_open.insert("rustc".into());
+        assert_eq!(
+            keys(&app),
+            vec![rustc, RowKey::Pid(3), RowKey::Pid(2), RowKey::Pid(1)]
+        );
+        app.proc_grouped = false;
+        assert_eq!(
+            keys(&app),
+            vec![RowKey::Pid(3), RowKey::Pid(2), RowKey::Pid(1)]
+        );
+    }
+
+    #[test]
+    fn a_process_that_ended_keeps_its_row() {
+        let mut app = app_with(vec![
+            vec![named(1, "sh", 1.0), named(2, "rustc", 90.0)],
+            vec![named(1, "sh", 1.0)],
+        ]);
+        app.proc_open.insert("rustc".into());
+        let rows = rows(&app, app.displayed_snap().unwrap());
+        let Row::Process { last_seen, .. } = &rows[2] else {
+            panic!("expected the ended rustc, got {:?}", rows[2]);
+        };
+        assert!(last_seen.is_some());
+        // Looking back at the moment it ran, it is an ordinary row again.
+        app.look_at(1);
+        assert_eq!(keys(&app), vec![RowKey::Pid(2), RowKey::Pid(1)]);
+    }
+
+    #[test]
+    fn the_cursor_follows_its_process() {
+        let mut app = app_with(vec![vec![named(1, "a", 9.0), named(2, "b", 5.0)]]);
+        app.proc_key = Some(RowKey::Pid(2));
+        let at = |app: &App| selected(app, &rows(app, app.displayed_snap().unwrap()));
+        assert_eq!(at(&app), 1);
+        app.ingest(Snapshot {
+            procs: vec![named(1, "a", 1.0), named(2, "b", 5.0)].into(),
+            ..Default::default()
+        });
+        assert_eq!(at(&app), 0);
+        // A second process of the same name folds it into its program's row.
+        app.ingest(Snapshot {
+            procs: vec![named(1, "a", 9.0), named(2, "b", 5.0), named(3, "b", 1.0)].into(),
+            ..Default::default()
+        });
+        assert_eq!(at(&app), 1);
+    }
+
+    #[test]
+    fn no_name_is_lost_at_80_columns() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut busy = named(4321, "rustc", 99.5);
+        busy.mem_rss = 5 << 30;
+        busy.net_rx_rate = Some(1.0);
+        busy.gpu_pct = Some(3.0);
+        let app = app_with(vec![vec![busy.clone()], vec![busy]]);
+        for w in [60, 80, 100, 150] {
+            let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
+            t.draw(|f| draw(f, f.area(), &app, app.displayed_snap().unwrap()))
+                .unwrap();
+            let text: String = t
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            for want in ["rustc", "4321", "99.5", "5.0 GB"] {
+                assert!(text.contains(want), "{want} missing at {w} columns");
+            }
         }
     }
 
@@ -668,22 +1127,26 @@ mod tests {
 
     #[test]
     fn filter_none_returns_full_sorted_list() {
-        let s = filtered_sorted(&fixture(), ProcSort::Cpu, None);
+        let all = fixture();
+        let s = filtered_sorted(&all, ProcSort::Cpu, None);
         assert_eq!(s.len(), 4);
     }
 
     #[test]
     fn filter_substring_is_case_insensitive() {
         // "BRAV" should still match "Bravo"; "Char" matches "charlie".
-        let a = filtered_sorted(&fixture(), ProcSort::Cpu, Some("BRAV"));
+        let all = fixture();
+        let a = filtered_sorted(&all, ProcSort::Cpu, Some("BRAV"));
         assert_eq!(names(&a), vec!["Bravo"]);
-        let b = filtered_sorted(&fixture(), ProcSort::Cpu, Some("Char"));
+        let all = fixture();
+        let b = filtered_sorted(&all, ProcSort::Cpu, Some("Char"));
         assert_eq!(names(&b), vec!["charlie"]);
     }
 
     #[test]
     fn filter_no_match_returns_empty() {
-        let s = filtered_sorted(&fixture(), ProcSort::Cpu, Some("zzz_no_proc"));
+        let all = fixture();
+        let s = filtered_sorted(&all, ProcSort::Cpu, Some("zzz_no_proc"));
         assert!(s.is_empty());
     }
 
@@ -691,7 +1154,8 @@ mod tests {
     fn filter_then_sort_preserves_sort_order() {
         // Two procs match "a" — alpha and charlie — and Cpu sort should
         // put charlie (30) before alpha (5).
-        let s = filtered_sorted(&fixture(), ProcSort::Cpu, Some("a"));
+        let all = fixture();
+        let s = filtered_sorted(&all, ProcSort::Cpu, Some("a"));
         // Hmm — "Bravo" and "delta" also contain 'a', so all 4 match.
         // Sort by CPU desc: Bravo 90, charlie 30, alpha 5, delta 0.5.
         assert_eq!(names(&s), vec!["Bravo", "charlie", "alpha", "delta"]);

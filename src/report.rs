@@ -401,7 +401,7 @@ mod tests {
     fn snap_with_procs(t_secs: u64, procs: Vec<ProcTick>) -> Snapshot {
         Snapshot {
             t: SystemTime::UNIX_EPOCH + Duration::from_secs(t_secs),
-            procs,
+            procs: procs.into(),
             ..Default::default()
         }
     }

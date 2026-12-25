@@ -65,6 +65,8 @@ mod nvidia {
                     power_w: None,
                     live_data_hint: None,
                     last_submitter_pid: None,
+                    shared_used_bytes: None,
+                    shared_total_bytes: None,
                 }
             })
             .collect()
@@ -245,6 +247,10 @@ impl GpuDiscovery {
                 {
                     dev.vram_used_bytes = Some(used);
                 }
+                if dev.shared_total_bytes.is_some() {
+                    dev.shared_used_bytes =
+                        read_amdgpu_vram_bytes(&device_path.join("mem_info_gtt_used"));
+                }
                 // hwmon dir name varies (hwmon0, hwmon1, ...) — find the
                 // first one nested under device/hwmon/.
                 if let Some(hwmon) = find_amdgpu_hwmon_dir(&device_path) {
@@ -326,6 +332,8 @@ fn discover() -> Vec<GpuTick> {
                 // whether the IOReport+SMC handles initialized.
                 live_data_hint: None,
                 last_submitter_pid: None,
+                shared_used_bytes: None,
+                shared_total_bytes: None,
             }
         })
         .collect()
@@ -547,6 +555,14 @@ fn discover_linux() -> (Vec<GpuTick>, Vec<Option<u32>>) {
         } else {
             None
         };
+        let shared_total_bytes = read_amdgpu_vram_bytes(&device_path.join("mem_info_gtt_total"))
+            .filter(|shared| {
+                is_integrated_amdgpu(
+                    device_path.join("uma").is_dir(),
+                    vram_total_bytes.unwrap_or(0),
+                    *shared,
+                )
+            });
         let live_data_hint = match vendor.as_str() {
             "AMD" => None, // refresh() will fill util/vram_used/temp/power
             "NVIDIA" => Some(HINT_LINUX_NVIDIA_NO_NVML.into()),
@@ -573,6 +589,8 @@ fn discover_linux() -> (Vec<GpuTick>, Vec<Option<u32>>) {
             power_w: None,
             live_data_hint,
             last_submitter_pid: None,
+            shared_used_bytes: None,
+            shared_total_bytes,
         });
         card_idx.push(Some(card_number));
     }
@@ -885,6 +903,19 @@ fn drm_device_path(card_idx: usize) -> std::path::PathBuf {
 }
 
 // ── AMDGPU sysfs helpers (linux | test for fixture-driven tests) ────────
+
+/// Whether an amdgpu device borrows system memory as its main memory.
+///
+/// Every amdgpu device has a system-memory pool (GTT), so its size alone
+/// can't tell: a desktop card with 8 GB in a 64 GB machine has a pool larger
+/// than its own memory. Newer kernels give built-in GPUs a `uma` directory;
+/// for older ones a carve-out this small next to a pool this large is not a
+/// card anyone sells.
+#[cfg(any(target_os = "linux", test))]
+fn is_integrated_amdgpu(has_uma_dir: bool, vram: u64, shared: u64) -> bool {
+    const SMALL_CARVE_OUT: u64 = 2 * 1024 * 1024 * 1024;
+    has_uma_dir || (vram > 0 && vram <= SMALL_CARVE_OUT && shared >= vram.saturating_mul(4))
+}
 
 /// Read a single u64 from `path` (whitespace-trimmed). Pure file IO so
 /// tests can drive it from a tempdir.

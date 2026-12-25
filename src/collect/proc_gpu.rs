@@ -103,6 +103,9 @@ impl ProcGpuCollector {
             let Ok(fd_iter) = fs::read_dir(&fd_dir) else {
                 continue;
             };
+            // One GPU context is often open through several descriptors, each
+            // reporting the context's whole use.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for fd_entry in fd_iter.flatten() {
                 // Filter to DRM device fds via readlink.
                 let target = match fs::read_link(fd_entry.path()) {
@@ -117,6 +120,9 @@ impl ProcGpuCollector {
                 let Ok(text) = fs::read_to_string(&fdinfo_path) else {
                     continue;
                 };
+                if drm_client(&text).is_some_and(|client| !seen.insert(client)) {
+                    continue;
+                }
                 let parsed = parse_fdinfo_drm(&text);
                 let entry = totals.entry(pid).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(parsed.engine_ns);
@@ -164,6 +170,21 @@ pub(crate) struct FdinfoDrm {
     pub engine_ns: u64,
     /// Sum of all `drm-memory-vram` and `drm-memory-gtt` keys in bytes.
     pub mem_bytes: u64,
+}
+
+/// What identifies one GPU context: the kernel's client id, which is unique
+/// per device. `None` when the driver doesn't report one, and then every
+/// descriptor counts, as there is no telling them apart.
+#[cfg(any(target_os = "linux", test))]
+fn drm_client(text: &str) -> Option<String> {
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+            .map(str::trim)
+    };
+    let id = field("drm-client-id")?;
+    let device = field("drm-pdev").or_else(|| field("drm-driver"));
+    Some(format!("{} {id}", device.unwrap_or("")))
 }
 
 /// Parse the DRM-relevant lines out of a fdinfo file. Pure text →
@@ -282,6 +303,19 @@ drm-memory-gtt:    65536 KiB
         let parsed = parse_fdinfo_drm(sample);
         assert_eq!(parsed.engine_ns, 1234567890 + 9876543210);
         assert_eq!(parsed.mem_bytes, (524288 + 65536) * 1024);
+    }
+
+    #[test]
+    fn a_context_is_identified_by_device_and_client_id() {
+        let fd = |dev: &str, id: u32| {
+            format!("drm-driver:\tamdgpu\ndrm-client-id:\t{id}\ndrm-pdev:\t{dev}\n")
+        };
+        let a = drm_client(&fd("0000:c1:00.0", 7));
+        assert!(a.is_some());
+        assert_eq!(a, drm_client(&fd("0000:c1:00.0", 7)));
+        assert_ne!(a, drm_client(&fd("0000:c1:00.0", 8)));
+        assert_ne!(a, drm_client(&fd("0000:03:00.0", 7)), "ids are per device");
+        assert_eq!(drm_client("drm-driver: nouveau\n"), None);
     }
 
     #[test]

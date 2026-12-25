@@ -7,10 +7,12 @@ use ratatui::{
 };
 
 use crate::app::{App, Snapshot};
-use crate::collect::GpuTick;
+use crate::collect::{GpuTick, QuickSet};
+use crate::programs::{self, Program};
+use crate::ui::mouse::Hit;
 use crate::ui::{
     graph::{self, GraphOpts, GraphStyle},
-    palette as p,
+    kit, palette as p,
     widgets::{block_bar_styled, human_bytes, panel},
 };
 
@@ -18,6 +20,28 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     if snap.gpus.is_empty() {
         draw_empty(f, area);
         return;
+    }
+
+    let users: Vec<Program> = {
+        let mut v = programs::group(&snap.procs);
+        v.retain(|g| g.gpu_pct.is_some() || g.gpu_mem.is_some_and(|m| m > 0));
+        let busy = |g: &Program| g.gpu_pct.unwrap_or(0.0);
+        v.sort_by(|a, b| {
+            busy(b)
+                .total_cmp(&busy(a))
+                .then_with(|| b.gpu_mem.cmp(&a.gpu_mem))
+        });
+        v
+    };
+    let table_h = match users.len() {
+        0 => 0,
+        _ if area.height < 24 => 0,
+        n => (n as u16 + 3).min(area.height / 3),
+    };
+    let [area, table] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(table_h)]).areas(area);
+    if table_h > 0 {
+        draw_users(f, table, app, &users);
     }
 
     let n = snap.gpus.len() as u16;
@@ -35,16 +59,56 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     }
 }
 
+/// Programs that use the GPU or hold memory on it, busiest first.
+fn draw_users(f: &mut Frame, area: Rect, app: &App, users: &[Program]) {
+    let inner = kit::boxed(f, area, "programs using the gpu", &users.len().to_string());
+    let end = inner.right();
+    let cols = [
+        kit::left("PROGRAM", 24),
+        kit::right("PROCS", 5),
+        kit::right("GPU%", 5),
+        kit::right("MEMORY", 9),
+    ];
+    let sx = kit::head(f, inner.x, inner.y, end, &cols);
+    kit::put(f, sx, inner.y, end, "GPU HISTORY", kit::muted());
+    let width = end.saturating_sub(sx);
+    let win = app.session_window(width);
+    let fit = inner.height.saturating_sub(1) as usize;
+    let shown: QuickSet<&str> = users.iter().take(fit).map(|g| g.name.as_str()).collect();
+    let series = app.history.proc_series(
+        &win,
+        |t| shown.get(t.name.as_str()).copied(),
+        |t| t.gpu_pct.unwrap_or(0.0),
+    );
+    for (i, g) in users.iter().take(fit).enumerate() {
+        let y = inner.y + 1 + i as u16;
+        let pct = g.gpu_pct.filter(|v| *v >= 0.5);
+        let v = [
+            (g.name.clone(), kit::plain()),
+            (g.pids.len().to_string(), kit::muted()),
+            (
+                pct.map(|v| format!("{v:.0}")).unwrap_or_default(),
+                kit::plain(),
+            ),
+            (g.gpu_mem.map(human_bytes).unwrap_or_default(), kit::muted()),
+        ];
+        kit::row(f, inner.x, y, end, &cols, &v);
+        let spark = Rect::new(sx, y, width, 1);
+        let shown = series.get(g.name.as_str());
+        kit::spark(f, app, spark, shown, &win, 100.0, p::brand());
+    }
+}
+
 /// Rows for the per-engine section: one label row + a bar per engine
 /// (renderer + tiler = 2) + a blank separator.
 const ENGINE_H: u16 = 4;
 
 fn draw_card(f: &mut Frame, area: Rect, gpu: &GpuTick, app: &App, snap: &Snapshot) {
-    // Mirror the CPU tab's two-section layout. Top: a "(last ~120s)" panel
+    // Mirror the CPU tab's two-section layout. Top: a panel
     // with a wide util-history chart and a counters column — the GPU analog
     // of CPU's aggregate panel. Bottom (Apple Silicon only): a per-engine
     // section with renderer/tiler bars — the analog of CPU's per-core block.
-    let title = format!("[{}] {} (last ~120s)", gpu.vendor, gpu.name);
+    let title = format!("[{}] {}", gpu.vendor, gpu.name);
     let block = panel(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -74,11 +138,17 @@ fn draw_card(f: &mut Frame, area: Rect, gpu: &GpuTick, app: &App, snap: &Snapsho
 
     // Left column: two stacked time-series — util on top, VRAM below — each a
     // labeled chart. Right column: the remaining scalar counters.
+    let [charts, axis] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(cols[0]);
     let chart_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-        .split(cols[0]);
+        .split(charts);
+    let len = app.history.cpu.len();
+    let win = app.window(len, axis.width);
+    kit::clock_axis(f, app, axis, &win, len);
 
+    app.hits.add(below_label(chart_rows[0]), Hit::Graph(len));
     draw_series(
         f,
         chart_rows[0],
@@ -86,6 +156,7 @@ fn draw_card(f: &mut Frame, area: Rect, gpu: &GpuTick, app: &App, snap: &Snapsho
         app.graph_style,
         app.graph_opts(),
     );
+    app.hits.add(below_label(chart_rows[1]), Hit::Graph(len));
     draw_series(
         f,
         chart_rows[1],
@@ -180,6 +251,22 @@ fn vram_total_denominator(gpu: &GpuTick, sys_total_bytes: u64) -> Option<(u64, b
 /// system RAM and gets a `shared` tag so the percentage isn't mistaken for a
 /// dedicated-VRAM figure.
 fn vram_value(gpu: &GpuTick, sys_total_bytes: u64) -> String {
+    // A GPU built into the CPU: a small fixed share that the driver fills
+    // first, then system memory. Only the two together can run out.
+    if let (Some(used), Some(total), Some((all, most))) = (
+        gpu.shared_used_bytes,
+        gpu.shared_total_bytes,
+        crate::insights::gpu_memory(gpu),
+    ) {
+        return format!(
+            "{} of {} ({:.0}%)   {} of it system memory, of {}",
+            human_bytes(all),
+            human_bytes(most),
+            100.0 * all as f32 / most as f32,
+            human_bytes(used),
+            human_bytes(total),
+        );
+    }
     match (
         vram_total_denominator(gpu, sys_total_bytes),
         gpu.vram_used_bytes,
@@ -199,6 +286,15 @@ fn vram_value(gpu: &GpuTick, sys_total_bytes: u64) -> String {
             )
         }
         (None, _) => "—".into(),
+    }
+}
+
+/// The graph of a chart: all of it but the first row.
+fn below_label(area: Rect) -> Rect {
+    Rect {
+        y: area.y + 1,
+        height: area.height.saturating_sub(1),
+        ..area
     }
 }
 

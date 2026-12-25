@@ -7,24 +7,24 @@ use ratatui::{
 };
 
 use crate::app::{App, Snapshot};
-use crate::ui::{
-    graph::{self, GraphStyle},
-    palette as p,
-    widgets::{block_bar_styled, panel},
-};
+use crate::ui::mouse::Hit;
+use crate::ui::{graph, palette as p, widgets::panel};
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     let v = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length((area.height / 3).max(8)),
+            Constraint::Min(0),
+        ])
         .split(area);
 
     draw_aggregate(f, v[0], app, snap);
-    draw_per_core(f, v[1], snap, app.graph_style);
+    draw_per_core(f, v[1], app, snap);
 }
 
 fn draw_aggregate(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
-    let block = panel("Aggregate CPU (last ~120s)");
+    let block = panel("cpu, whole machine");
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -43,6 +43,14 @@ fn draw_aggregate(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
         width: cols[0].width,
         height: cols[0].height.saturating_sub(2),
     };
+    let win = app.window(series.len(), spark_area.width);
+    let axis = Rect {
+        y: spark_area.bottom(),
+        height: 1,
+        ..spark_area
+    };
+    app.hits.add(spark_area, Hit::Graph(series.len()));
+    crate::ui::kit::clock_axis(f, app, axis, &win, series.len());
     graph::render(
         f,
         spark_area,
@@ -90,13 +98,21 @@ fn draw_aggregate(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
     );
 }
 
-fn draw_per_core(f: &mut Frame, area: Rect, snap: &Snapshot, style: GraphStyle) {
-    let block = panel("Per-core utilization");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, pct) in snap.cpu.per_core.iter().enumerate() {
+/// Every core with its own history: which ones are busy, and for how long.
+fn draw_per_core(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    use crate::ui::kit;
+    let cores = &snap.cpu.per_core;
+    let busiest = cores.iter().copied().fold(0.0, f32::max);
+    let inner = kit::boxed(f, area, "each core", &format!("busiest {busiest:.0}%"));
+    if inner.height == 0 || cores.is_empty() {
+        return;
+    }
+    let per_col = inner.height as usize;
+    let columns = cores.len().div_ceil(per_col) as u16;
+    let w = inner.width / columns;
+    for (i, pct) in cores.iter().enumerate() {
+        let x = inner.x + (i / per_col) as u16 * w;
+        let y = inner.y + (i % per_col) as u16;
         let color = if *pct >= 85.0 {
             p::status_error()
         } else if *pct >= 60.0 {
@@ -104,24 +120,17 @@ fn draw_per_core(f: &mut Frame, area: Rect, snap: &Snapshot, style: GraphStyle) 
         } else {
             p::status_good()
         };
-        let bar = block_bar_styled(*pct / 100.0, inner.width.saturating_sub(14), color, style);
-        let mut spans = vec![Span::styled(
-            format!("c{:>3} ", i),
-            Style::default().fg(p::text_muted()),
-        )];
-        spans.extend(bar.spans);
-        spans.push(Span::styled(
-            format!(" {:>5.1}%", pct),
-            Style::default()
-                .fg(p::text_primary())
-                .add_modifier(Modifier::BOLD),
-        ));
-        lines.push(Line::from(spans));
+        let end = (x + w).saturating_sub(2).max(x);
+        kit::put_right(f, x, y, (x + 3).min(end), &i.to_string(), kit::muted());
+        let fg = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        kit::put_right(f, x + 3, y, (x + 8).min(end), &format!("{pct:.0}%"), fg);
+        let spark = Rect::new(x + 9, y, end.saturating_sub(x + 9), 1);
+        if let Some(ring) = app.history.per_core.get(i).filter(|_| spark.width >= 4) {
+            let series: Vec<f32> = ring.iter().map(|v| v / 100.0).collect();
+            app.hits.add(spark, Hit::Graph(series.len()));
+            graph::render(f, spark, &series, app.graph_style, color, app.graph_opts());
+        }
     }
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        inner,
-    );
 }
 
 fn kv(k: &str, v: String, val_color: ratatui::style::Color) -> Line<'static> {

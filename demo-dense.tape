@@ -8,7 +8,7 @@
 #
 # Prereqs learned the hard way:
 #   - The frame must be 130x44, the size the grid was drawn at. At FontSize 14
-#     with Padding 10 that is exactly Width 1222 x Height 743 — measured with
+#     with Padding 10 that is exactly Width 1222 x Height 870 on Linux — measured with
 #     `tput cols/lines` inside vhs, not guessed, because pixel dimensions off
 #     by a cell change the band heights the GIF is meant to show. (The compact
 #     three-box fallback is far below this, at 100x37.)
@@ -16,11 +16,11 @@
 #     to draw and the process table has a clear top row. `yes` drives cpu,
 #     cores and procs; the looping rate-limited downloads drive the net
 #     mirror and the disk box's write trace at the same time.
-#   - `--tick 250` is not cosmetic. Graphs hold one sample per column and
+#   - `--tick 125` is not cosmetic. Graphs hold two samples per column and
 #     fill from the right in real time, so at the 1 Hz default the ~120
-#     column cpu graph needs two minutes — most of the GIF would be empty
+#     column cpu graph needs four minutes — most of the GIF would be empty
 #     space, which reads as a broken render rather than an honest one. At
-#     4 Hz it fills in ~30s and nothing is faked: every axis measures the
+#     8 Hz it fills in ~30s and nothing is faked: every axis measures the
 #     history it is actually showing and says so on screen.
 #   - HOME is redirected to a scratch tree (see scripts/demo-dense-env.sh) so
 #     the recording doesn't inherit the operator's theme, and doesn't
@@ -35,7 +35,7 @@ Output demo-dense.gif
 Set Shell "bash"
 Set FontSize 14
 Set Width 1222
-Set Height 743
+Set Height 870
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 30ms
 Set Framerate 18
@@ -64,22 +64,24 @@ Enter
 # The first lands in the scratch HOME, which also gives the disk box a write
 # trace to draw; the rest go to /dev/null so the recording doesn't write most
 # of a gigabyte to the operator's SSD.
-Type "while :; do curl -s --limit-rate 5M http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz -o $HOME/dl.bin; done & echo $! > $HOME/dl.pid"
+Type "while :; do curl -s --limit-rate 5M http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz -o $HOME/dl.bin; done &"
 Enter
-Type "for i in 1 2 3; do while :; do curl -s --limit-rate 5M http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz -o /dev/null; done & echo $! >> $HOME/dl.pid; done"
+Type "for i in 1 2 3; do while :; do curl -s --limit-rate 5M http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz -o /dev/null; done & done"
 Enter
 Type "clear"
 Enter
+
+# Launch. No sudo, no config. Hidden until the graphs have a history: an empty
+# one says nothing.
+Type "syswatch --dense --tick 125"
+Enter
+Sleep 30s
 Show
 
-# Launch. No sudo, no config.
-Type "syswatch --dense --tick 250"
-Enter
-
-# Let all six boxes fill from the right at once: cpu's full-height graph and
+# All six boxes at once: cpu's full-height graph and
 # its vitals row, memory's composition and history, the mirrored net pair,
 # the per-core grid, disk read/write, and the process table sorted by cpu.
-Sleep 26s
+Sleep 8s
 
 # Walk down to a live process. Rows are ordered by cpu, and the detail block
 # is hoisted into the top of the same box — it expands in place, above the
@@ -107,7 +109,7 @@ Sleep 5s
 Escape
 Sleep 2s
 
-# Deliberately NOT shown: `V` cycling back to the twelve-tab full view. It
+# Deliberately NOT shown: `V` cycling back to the tabbed full view. It
 # works, it keeps the collector warm, and at this size it renders correctly —
 # but that view is already the README's lead GIF, and re-recording it here
 # buys nothing except megabytes. The story this GIF has to tell is the one
@@ -116,13 +118,10 @@ Sleep 2s
 Type "q"
 Sleep 1s
 
-# Tear down the background load (hidden). The download loop has to die before
-# the curl it is currently running, or it just starts another one — and it
-# would outlive this shell, still pulling 20M/s, if neither happened.
+# Tear down the background load (hidden). Only this shell's own jobs, so a
+# `yes` of the operator's survives. Each loop has to die before its curl, or
+# it just starts another one; that last curl ends with its file.
 Hide
-Type "kill $(cat $HOME/dl.pid) 2>/dev/null; pkill -f 'archive.ubuntu' 2>/dev/null"
-Enter
-Sleep 500ms
-Type "pkill -x yes 2>/dev/null; rm -f $HOME/dl.bin $HOME/dl.pid; clear"
+Type "kill $(jobs -p); rm -f $HOME/dl.bin; clear"
 Enter
 Sleep 500ms

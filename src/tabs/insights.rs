@@ -1,340 +1,344 @@
+//! What the rules found at the displayed moment, what they found earlier, and
+//! what they looked at and passed over.
+
 use ratatui::{
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Span},
-    widgets::Paragraph,
+    text::Line,
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 
-use crate::app::{App, Snapshot};
-use crate::insights::{Insight, Severity};
-use crate::ui::palette as p;
+use crate::app::{App, Snapshot, TabId};
+use crate::insights::{self, Insight, RULES};
+use crate::tabs::incidents;
+use crate::ui::mouse::Hit;
+use crate::ui::{graph, kit, palette as p, widgets::human_bytes};
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, _snap: &Snapshot) {
-    if area.height < 4 || area.width < 20 {
+/// Where Enter goes from a selected line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub tab: TabId,
+    /// The moment to go to; `None` stays at the displayed one.
+    pub tick: Option<u64>,
+}
+
+/// Everything the cursor can be on: current findings, then the other
+/// incidents of the session.
+pub fn targets(app: &App) -> Vec<Target> {
+    let now = app.displayed_findings().iter().map(|i| Target {
+        tab: i.suggested_tab,
+        tick: None,
+    });
+    let rest = other_incidents(app).map(|(_, i)| Target {
+        tab: i.tab,
+        tick: Some(i.start),
+    });
+    now.chain(rest).collect()
+}
+
+fn other_incidents(app: &App) -> impl Iterator<Item = (usize, &insights::Incident)> {
+    let here = app.history.tick_at(app.scrub_offset);
+    incidents::newest_first(app).filter(move |(_, i)| !i.contains(here))
+}
+
+pub fn draw(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot) {
+    let now = app.displayed_findings();
+    let last = targets(app).len().saturating_sub(1);
+    let sel = app.insight_sel.min(last);
+
+    // Graphs are what the spare rows are for, up to a point.
+    let wanted: u16 = now.iter().map(|i| lines(i).len() as u16 + 1).sum::<u16>() + 2;
+    let top = match now {
+        [] => 3,
+        _ => (wanted + 6 * now.len().min(2) as u16)
+            .min(area.height * 3 / 5)
+            .max(5),
+    }
+    .min(area.height);
+    let [upper, lower] =
+        Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(area);
+    draw_now(f, upper, app, now, sel);
+    let [earlier, checked] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(lower);
+    draw_earlier(f, earlier, app, sel.checked_sub(now.len()));
+    draw_checked(f, checked, now, snap);
+}
+
+fn lines(i: &Insight) -> Vec<String> {
+    let mut out: Vec<String> = i.body.iter().filter(|b| !b.is_empty()).cloned().collect();
+    out.push(format!("Enter opens {}", i.suggested_tab.title()));
+    out
+}
+
+fn draw_now(f: &mut Frame, area: Rect, app: &App, now: &[Insight], sel: usize) {
+    let title = match app.displayed_snap() {
+        Some(s) if app.scrub_offset > 0 => format!("at {}", kit::clock(s.t)),
+        _ => "now".into(),
+    };
+    let note = match now.len() {
+        0 => "nothing found".to_string(),
+        1 => "1 finding".into(),
+        n => format!("{n} findings"),
+    };
+    let inner = kit::boxed(f, area, &title, &note);
+    let end = inner.right();
+    if now.is_empty() {
+        kit::put(
+            f,
+            inner.x,
+            inner.y,
+            end,
+            "\u{2713} nothing needs you",
+            Style::default().fg(p::status_good()),
+        );
         return;
     }
+    let text: u16 = now.iter().map(|i| lines(i).len() as u16 + 1).sum();
+    // The findings that get a graph, and how high it is.
+    let spare = inner.height.saturating_sub(text);
+    let charts = now.iter().filter(|i| series(app, i).is_some()).count() as u16;
+    let chart_h = spare.checked_div(charts).unwrap_or(0).min(8);
 
-    // Top status strip.
-    let strip_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 1,
-    };
-    draw_strip(f, strip_area, &app.insights);
-
-    // Cards area starts one row below the strip.
-    let cards_area = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: area.height.saturating_sub(2),
-    };
-    draw_cards(f, cards_area, &app.insights);
-
-    let footer_area = Rect {
-        x: area.x,
-        y: area.y + area.height - 1,
-        width: area.width,
-        height: 1,
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            "  Insights are read-only suggestions — they never modify processes, files, or services.",
-            Style::default().fg(p::text_muted()),
-        )]))
-        .style(Style::default().bg(p::bg())),
-        footer_area,
-    );
-}
-
-fn draw_strip(f: &mut Frame, area: Rect, insights: &[Insight]) {
-    let crit = insights
-        .iter()
-        .filter(|i| i.severity == Severity::Crit)
-        .count();
-    let warn = insights
-        .iter()
-        .filter(|i| i.severity == Severity::Warn)
-        .count();
-    let info = insights
-        .iter()
-        .filter(|i| i.severity == Severity::Info)
-        .count();
-    let active = crit + warn;
-
-    let dot_color = if crit > 0 {
-        p::status_error()
-    } else if warn > 0 {
-        p::status_warn()
+    let mut y = inner.y;
+    // Start with the selected one where not all fit.
+    let skip = if text > inner.height {
+        sel.min(now.len() - 1)
     } else {
-        p::status_good()
+        0
     };
-    let summary = if active == 0 {
-        Span::styled(
-            "0 active  — system nominal",
-            Style::default()
-                .fg(p::status_good())
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            format!("{} active", active),
-            Style::default().fg(dot_color).add_modifier(Modifier::BOLD),
-        )
-    };
-    let breakdown = format!("  ({} crit  {} warn  {} info)", crit, warn, info);
-    let line = Line::from(vec![
-        Span::styled(" \u{25cf} ", Style::default().fg(dot_color)),
-        summary,
-        Span::styled(breakdown, Style::default().fg(p::text_muted())),
-    ]);
-    f.render_widget(
-        Paragraph::new(line).style(Style::default().bg(p::bg())),
-        area,
-    );
-}
-
-fn draw_cards(f: &mut Frame, area: Rect, insights: &[Insight]) {
-    // Paint the full cards area with the theme bg first. Each `draw_card`
-    // call only paints into its own 6-row box, so when there are fewer
-    // cards than fit (the common case — 0–2 insights vs. a 30-row tab),
-    // the area below the last card would otherwise show whatever ratatui
-    // cleared the buffer to (terminal default, typically black). With
-    // explicit-bg themes this rendered as a black band below the top
-    // card; this pre-fill keeps the rest of the tab on theme.
-    f.render_widget(Paragraph::new("").style(Style::default().bg(p::bg())), area);
-
-    if insights.is_empty() {
-        draw_all_clear(f, area);
-        return;
-    }
-
-    let card_h: u16 = 6;
-    let max_cards = (area.height / card_h).max(1) as usize;
-    let mut y = area.y;
-    for ins in insights.iter().take(max_cards) {
-        let card_rect = Rect {
-            x: area.x,
-            y,
-            width: area.width,
-            height: card_h.min(area.y + area.height - y),
-        };
-        draw_card(f, card_rect, ins);
-        y += card_h;
-    }
-}
-
-fn draw_card(f: &mut Frame, area: Rect, ins: &Insight) {
-    let (sev_fg, sev_bg) = match ins.severity {
-        Severity::Crit => (p::status_error(), p::err_bg()),
-        Severity::Warn => (p::status_warn(), p::warn_bg()),
-        Severity::Info => (p::brand(), p::selection_bg()),
-    };
-
-    // Render lines manually so we can paint the left stripe.
-    // Row 0 (top border), 1 (badge + title), 2 (body1), 3 (body2), 4 (body3 / blank), 5 (suggested tab)
-    let rows = area.height as usize;
-    let w = area.width as usize;
-
-    // Top border
-    let top = Line::from(vec![Span::styled(
-        format!("\u{250C}{}\u{2510}", "\u{2500}".repeat(w.saturating_sub(2))),
-        Style::default().fg(p::border()),
-    )]);
-    // Bottom border (only rendered if there's room)
-    let bot = Line::from(vec![Span::styled(
-        format!("\u{2514}{}\u{2518}", "\u{2500}".repeat(w.saturating_sub(2))),
-        Style::default().fg(p::border()),
-    )]);
-
-    let mut lines: Vec<Line> = Vec::with_capacity(rows);
-    lines.push(top);
-
-    // Row 1: stripe + badge + title
-    let badge = format!(" {} ", ins.severity.label());
-    let body_pad = "  ";
-    let title_w = w
-        .saturating_sub(1) // stripe
-        .saturating_sub(badge.chars().count())
-        .saturating_sub(body_pad.chars().count())
-        .saturating_sub(1); // right border
-    let title_truncated = truncate(&ins.title, title_w);
-    lines.push(Line::from(vec![
-        Span::styled("\u{2503}", Style::default().fg(sev_fg)), // ┃ stripe
-        Span::styled(
-            badge,
-            Style::default()
-                .fg(sev_fg)
-                .bg(sev_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            title_truncated,
-            Style::default()
-                .fg(p::text_primary())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            pad_right(
-                w,
-                1 + ins.severity.label().chars().count()
-                    + 2
-                    + 1
-                    + truncate(&ins.title, title_w).chars().count(),
-                1,
-            ),
-            Style::default().bg(p::bg()),
-        ),
-        Span::styled("\u{2502}", Style::default().fg(p::border())),
-    ]));
-
-    // Body lines (up to 3)
-    for i in 0..3 {
-        if i + 2 >= rows.saturating_sub(1) {
+    for (n, i) in now.iter().enumerate().skip(skip) {
+        if y >= inner.bottom() {
             break;
         }
-        let text = ins.body.get(i).cloned().unwrap_or_default();
-        let body_color = if i == 0 {
-            p::text_primary()
-        } else {
-            p::text_muted()
+        let text = Rect {
+            y,
+            height: lines(i).len() as u16 + 1,
+            ..inner
         };
-        let truncated = truncate(&text, w.saturating_sub(4));
-        lines.push(Line::from(vec![
-            Span::styled("\u{2503}", Style::default().fg(sev_fg)),
-            Span::raw("  "),
-            Span::styled(truncated.clone(), Style::default().fg(body_color)),
-            Span::styled(
-                pad_right(w, 1 + 2 + truncated.chars().count(), 1),
-                Style::default().bg(p::bg()),
-            ),
-            Span::styled("\u{2502}", Style::default().fg(p::border())),
-        ]));
+        app.hits.add(text.intersection(inner), Hit::Finding(n));
+        if n == sel {
+            kit::select(
+                f,
+                Rect {
+                    y,
+                    height: 1,
+                    ..inner
+                },
+                y,
+            );
+        }
+        let color = Style::default()
+            .fg(kit::severity_color(i.severity))
+            .add_modifier(Modifier::BOLD);
+        kit::put(
+            f,
+            inner.x,
+            y,
+            end,
+            &i.severity.label().to_lowercase(),
+            color,
+        );
+        kit::put(f, inner.x + 6, y, end, &i.title, kit::bold());
+        let here = app.history.tick_at(app.scrub_offset);
+        let since = app
+            .history
+            .incidents
+            .iter()
+            .rev()
+            .find(|inc| inc.rule == i.rule && inc.contains(here));
+        if let Some(inc) = since {
+            kit::put_right(
+                f,
+                inner.x + 8 + i.title.chars().count() as u16,
+                y,
+                end,
+                &format!("since {}", kit::clock(inc.started)),
+                kit::muted(),
+            );
+        }
+        y += 1;
+        for l in lines(i) {
+            if y < inner.bottom() {
+                kit::put(f, inner.x + 6, y, end, &l, kit::muted());
+            }
+            y += 1;
+        }
+        if chart_h >= 3 {
+            if let Some((s, top)) = series(app, i) {
+                let area = Rect {
+                    x: inner.x + 6,
+                    y,
+                    width: inner.width.saturating_sub(6 + 7),
+                    height: chart_h - 1,
+                };
+                if area.bottom() < inner.bottom() {
+                    app.hits.add(area, Hit::Graph(s.len()));
+                    graph::render(
+                        f,
+                        area,
+                        &s,
+                        app.graph_style,
+                        kit::severity_color(i.severity),
+                        app.graph_opts(),
+                    );
+                    kit::put_right(f, area.right(), y, end, &top, kit::muted());
+                    let win = app.window(s.len(), area.width);
+                    kit::clock_axis(
+                        f,
+                        app,
+                        Rect {
+                            y: area.bottom(),
+                            height: 1,
+                            ..area
+                        },
+                        &win,
+                        s.len(),
+                    );
+                    y += chart_h;
+                }
+            }
+        }
     }
-
-    // Last interior row: suggested tab
-    if rows >= 3 {
-        let tab_label = format!("\u{2192} open {} tab", ins.suggested_tab.title());
-        let truncated = truncate(&tab_label, w.saturating_sub(4));
-        lines.push(Line::from(vec![
-            Span::styled("\u{2503}", Style::default().fg(sev_fg)),
-            Span::raw("  "),
-            Span::styled(truncated.clone(), Style::default().fg(p::brand())),
-            Span::styled(
-                pad_right(w, 1 + 2 + truncated.chars().count(), 1),
-                Style::default().bg(p::bg()),
-            ),
-            Span::styled("\u{2502}", Style::default().fg(p::border())),
-        ]));
-    }
-
-    lines.push(bot);
-
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(p::bg())),
-        area,
-    );
 }
 
-fn draw_all_clear(f: &mut Frame, area: Rect) {
-    let card_rect = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 6.min(area.height),
-    };
-    let ins = Insight {
-        severity: Severity::Info,
-        title: "no anomalies detected".into(),
-        body: vec![
-            "All checks passed: swap, runaway procs, disk fill, memory pressure, load, zombies."
-                .into(),
-            "Insights re-evaluate every tick from the rolling session window.".into(),
-        ],
-        suggested_tab: crate::app::TabId::Overview,
-        culprit: None,
-    };
-    draw_card(f, card_rect, &ins);
+/// The history a finding is about, scaled, with the value at the top.
+fn series(app: &App, i: &Insight) -> Option<(Vec<f32>, String)> {
+    let h = &app.history;
+    let pct = |r: &crate::collect::Ring<f32>| r.iter().map(|v| v / 100.0).collect();
+    Some(match i.rule {
+        "cpu" | "cpu_unusual" | "load" | "runaway" => (pct(&h.cpu), "100%".into()),
+        "heat" => (pct(&h.hottest), "100\u{b0}".into()),
+        "memory" | "memory_jump" | "memory_stall" | "leak" => (
+            h.mem.to_vec(),
+            app.displayed_snap()
+                .map(|s| kit::short_bytes(s.mem.total_bytes))
+                .unwrap_or_default(),
+        ),
+        "swap" => {
+            let total = app.displayed_snap()?.mem.swap_total_bytes.max(1);
+            (
+                h.swap.iter().map(|v| *v as f32 / total as f32).collect(),
+                kit::short_bytes(total),
+            )
+        }
+        "disk_stall" => kit::rate_scale(app, h.io_rate.to_vec(), 200),
+        "gpu_busy" => (pct(&h.gpu_util), "100%".into()),
+        _ => return None,
+    })
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else if max <= 1 {
-        s.chars().take(max).collect()
-    } else {
-        let mut out: String = s.chars().take(max - 1).collect();
-        out.push('\u{2026}'); // …
-        out
+fn draw_earlier(f: &mut Frame, area: Rect, app: &App, sel: Option<usize>) {
+    let n = other_incidents(app).count();
+    let inner = kit::boxed(f, area, "other incidents in this session", &n.to_string());
+    if n == 0 {
+        kit::put(f, inner.x, inner.y, inner.right(), "none", kit::muted());
+        return;
     }
+    incidents::draw_list(f, inner, app, other_incidents(app), sel);
 }
 
-fn pad_right(width: usize, used: usize, right_reserve: usize) -> String {
-    let target = width.saturating_sub(used).saturating_sub(right_reserve);
-    " ".repeat(target)
+fn draw_checked(f: &mut Frame, area: Rect, now: &[Insight], snap: &Snapshot) {
+    let passed = insights::not_raised(snap);
+    let inner = kit::boxed(f, area, "checked and not raised", &passed.len().to_string());
+    let mut text: Vec<Line> = Vec::new();
+    for n in &passed {
+        text.push(Line::styled(n.title.clone(), kit::plain()));
+        text.extend(
+            n.reason
+                .iter()
+                .map(|r| Line::styled(r.clone(), kit::muted())),
+        );
+        text.push(Line::default());
+    }
+    let quiet: Vec<&str> = RULES
+        .iter()
+        .filter(|(rule, _)| now.iter().all(|i| i.rule != *rule))
+        .map(|(_, name)| *name)
+        .collect();
+    text.push(Line::styled("quiet", kit::plain()));
+    text.push(Line::styled(quiet.join(", "), kit::muted()));
+    text.push(Line::styled(
+        format!(
+            "{} free, fullest volume {:.0}%",
+            human_bytes(snap.mem.available_bytes),
+            snap.disks
+                .iter()
+                .filter(|d| !d.read_only)
+                .map(|d| d.usage_pct)
+                .fold(0.0, f32::max)
+        ),
+        kit::muted(),
+    ));
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), inner);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect::CpuTick;
+    use crate::config::SyswatchConfig;
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::time::{Duration, SystemTime};
 
-    #[test]
-    fn truncate_no_op_when_shorter_than_max() {
-        assert_eq!(truncate("abc", 10), "abc");
-        assert_eq!(truncate("", 5), "");
+    fn app() -> App {
+        let mut app = App::new(TabId::Insights, SyswatchConfig::default());
+        let usage = [[2.0; 10], [80.0; 10], [2.0; 10]].concat();
+        for (i, u) in usage.into_iter().enumerate() {
+            app.ingest(Snapshot {
+                t: SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64),
+                cpu: CpuTick {
+                    usage_pct: u,
+                    per_core: vec![u; 4],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        app
+    }
+
+    fn text(app: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, f.area(), app, app.displayed_snap().unwrap()))
+            .unwrap();
+        let buf = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
     }
 
     #[test]
-    fn truncate_no_op_when_exact_length() {
-        assert_eq!(truncate("abcde", 5), "abcde");
+    fn a_quiet_moment_says_so_and_still_lists_what_cleared() {
+        let app = app();
+        let s = text(&app, 120, 36);
+        assert!(s.contains("nothing needs you"), "{s}");
+        assert!(s.contains("cpu 80% of the machine"), "{s}");
+        let t = targets(&app);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].tick, Some(12));
     }
 
     #[test]
-    fn truncate_adds_ellipsis_when_longer() {
-        // max=5: keep 4 chars, append ellipsis → 5 user-perceived chars.
-        assert_eq!(truncate("abcdefghij", 5), "abcd\u{2026}");
+    fn looking_back_shows_the_finding_of_then() {
+        let mut app = app();
+        app.look_at(15);
+        let s = text(&app, 120, 36);
+        assert!(
+            s.contains("1 finding") && !s.contains("nothing needs you"),
+            "{s}"
+        );
+        assert_eq!(targets(&app)[0].tick, None);
     }
 
     #[test]
-    fn truncate_max_one_hard_cuts_no_ellipsis() {
-        // The ellipsis itself would consume the only slot, so the
-        // function hard-cuts in this regime.
-        assert_eq!(truncate("abcdef", 1), "a");
-    }
-
-    #[test]
-    fn truncate_max_zero_yields_empty() {
-        assert_eq!(truncate("abcdef", 0), "");
-    }
-
-    #[test]
-    fn truncate_counts_codepoints_not_bytes() {
-        // 'é' is 1 codepoint but 2 UTF-8 bytes — counting chars means
-        // multibyte strings don't get cut mid-codepoint.
-        let s = "éééééé";
-        assert_eq!(truncate(s, 6), s);
-        assert_eq!(truncate(s, 3), "éé\u{2026}");
-    }
-
-    #[test]
-    fn pad_right_emits_remaining_spaces() {
-        // width 20, used 5, reserved 3 → 12 spaces left.
-        let out = pad_right(20, 5, 3);
-        assert_eq!(out.len(), 12);
-        assert!(out.chars().all(|c| c == ' '));
-    }
-
-    #[test]
-    fn pad_right_saturates_to_zero_when_used_exceeds_width() {
-        assert_eq!(pad_right(10, 20, 0), "");
-    }
-
-    #[test]
-    fn pad_right_saturates_when_reserve_exceeds_remaining() {
-        // width=10, used=5, right_reserve=20 → underflow → 0.
-        assert_eq!(pad_right(10, 5, 20), "");
+    fn draws_at_any_size() {
+        let mut app = app();
+        for back in [0, 15] {
+            app.look_at(back);
+            for (w, h) in [(20, 4), (80, 20), (150, 40), (300, 80)] {
+                text(&app, w, h);
+            }
+        }
     }
 }

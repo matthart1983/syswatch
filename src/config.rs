@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 pub const MIN_TICK_MS: u64 = 100;
 pub const MAX_TICK_MS: u64 = 5000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyswatchConfig {
     /// Active theme name (must match a built-in from `crate::ui::theme::THEME_NAMES`).
     pub theme: String,
-    /// Active graph style — `"bars"` or `"dots"`.
+    /// Active graph style — `"dots"`, one dot per sample, or `"bars"`, one
+    /// character per sample.
     pub graph_style: String,
     /// btop-style fade + faint grid effect. When `true`, every chart in the
     /// app renders columns with a right-bright / left-dim color gradient
@@ -36,8 +37,16 @@ pub struct SyswatchConfig {
     pub view: String,
     /// Tab the app opens on. Lowercase tab name, e.g. `"overview"` / `"cpu"`.
     pub default_tab: String,
+    /// Take clicks and the wheel. While on, most terminals need Shift held to
+    /// select text.
+    #[serde(default = "default_mouse")]
+    pub mouse: bool,
     /// Sample interval in milliseconds. Clamped to `[100, 5000]` on load.
     pub tick_ms: u64,
+}
+
+fn default_mouse() -> bool {
+    true
 }
 
 fn default_view() -> String {
@@ -48,10 +57,11 @@ impl Default for SyswatchConfig {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
-            graph_style: "bars".into(),
+            graph_style: "dots".into(),
             graph_fade: false,
             view: default_view(),
             default_tab: "overview".into(),
+            mouse: true,
             tick_ms: 1000,
         }
     }
@@ -103,7 +113,7 @@ impl SyswatchConfig {
             self.theme = "dark".into();
         }
         if self.graph_style.is_empty() {
-            self.graph_style = "bars".into();
+            self.graph_style = "dots".into();
         }
         if self.default_tab.is_empty() {
             self.default_tab = "overview".into();
@@ -145,7 +155,7 @@ mod tests {
     fn defaults_are_stable() {
         let c = SyswatchConfig::default();
         assert_eq!(c.theme, "dark");
-        assert_eq!(c.graph_style, "bars");
+        assert_eq!(c.graph_style, "dots");
         assert_eq!(c.default_tab, "overview");
         assert_eq!(c.tick_ms, 1000);
     }
@@ -172,11 +182,12 @@ mod tests {
             graph_fade: false,
             view: "full".into(),
             default_tab: "".into(),
+            mouse: true,
             tick_ms: 1000,
         };
         c.validate();
         assert_eq!(c.theme, "dark");
-        assert_eq!(c.graph_style, "bars");
+        assert_eq!(c.graph_style, "dots");
         assert_eq!(c.default_tab, "overview");
     }
 
@@ -188,6 +199,7 @@ mod tests {
             graph_fade: true,
             view: "full".into(),
             default_tab: "cpu".into(),
+            mouse: true,
             tick_ms: 500,
         };
         let before = c.clone();
@@ -207,6 +219,7 @@ mod tests {
             graph_fade: true,
             view: "full".into(),
             default_tab: "memory".into(),
+            mouse: true,
             tick_ms: 750,
         };
         let s = toml::to_string_pretty(&original).unwrap();

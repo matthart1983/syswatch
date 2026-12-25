@@ -38,6 +38,9 @@
 //!   vectors. `EncodedTick::services` is `None` when it matches the
 //!   previous tick's, `Some(_)` otherwise (including the first tick).
 //!
+//! Measurements added after v3 follow the tick inside its record, which
+//! older versions skip and older files lack: see [`TickExtra`].
+//!
 //! No periodic keyframe is needed for either scheme: replay is a
 //! sequential decode from byte 0, never a random seek into the middle
 //! of the file, so there's nothing to reset a keyframe *for*. The
@@ -234,6 +237,9 @@ impl ProcVolatile {
             mem_swap: self.mem_swap,
             mem_peak: self.mem_peak,
             power_w: self.power_w,
+            // Carried by `TickExtra`.
+            ended_children_cpu_pct: None,
+            service: None,
         }
     }
 }
@@ -264,23 +270,73 @@ struct EncodedTick {
     proc_volatile: Vec<ProcVolatile>,
 }
 
+/// Measurements added since format v3, stored behind the tick they belong to.
+///
+/// postcard decodes a record from the front and ignores what is left over, so
+/// appending keeps both directions working under one version number: an older
+/// syswatch replays a new file without these, and a record without them (any
+/// file from 0.14 or earlier) decodes here as all-default. The same goes for
+/// a later addition, as long as it goes at the end, in a struct of its own.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TickExtra {
+    shmem_bytes: Option<u64>,
+    disk_busy_pct: Option<f32>,
+    system_power_is_total: bool,
+    /// Shared memory used and total, in the order of the tick's GPUs.
+    gpu_shared: Vec<(Option<u64>, Option<u64>)>,
+    /// Index into the tick's processes, for the few that have a figure.
+    ended_children: Vec<(u32, f32)>,
+    /// Service of each entry in `new_procs`, in the same order.
+    new_proc_services: Vec<Option<String>>,
+}
+
 /// Shared identity/services bookkeeping, mirrored on the encode and
 /// decode side so each stays in sync with what the other actually
 /// wrote/read rather than assuming a periodic reset.
 #[derive(Default)]
 struct IdentityTracker {
     known: HashMap<u32, ProcIdentity>,
+    /// Service of each known pid that has one.
+    services_of: HashMap<u32, String>,
     last_services: Option<Vec<ServiceTick>>,
 }
 
 impl IdentityTracker {
-    fn encode(&mut self, snap: &Snapshot) -> EncodedTick {
+    fn encode(&mut self, snap: &Snapshot) -> (EncodedTick, TickExtra) {
+        let mut extra = TickExtra {
+            shmem_bytes: snap.mem.shmem_bytes,
+            disk_busy_pct: snap.disk_io.busy_pct,
+            system_power_is_total: snap.power.system_power_is_total,
+            gpu_shared: snap
+                .gpus
+                .iter()
+                .map(|g| (g.shared_used_bytes, g.shared_total_bytes))
+                .collect(),
+            ..Default::default()
+        };
         let mut new_procs = Vec::new();
         let mut proc_volatile = Vec::with_capacity(snap.procs.len());
-        for p in &snap.procs {
+        let measured = |p: &ProcTick| p.ended_children_cpu_pct.is_some();
+        let some = |p: &ProcTick| p.ended_children_cpu_pct > Some(0.0);
+        if snap.procs.iter().any(measured) && !snap.procs.iter().any(some) {
+            // One zero tells "none ended" from "not measured".
+            extra.ended_children.push((0, 0.0));
+        }
+        for (i, p) in snap.procs.iter().enumerate() {
+            if let Some(cpu) = p.ended_children_cpu_pct.filter(|c| *c > 0.0) {
+                extra.ended_children.push((i as u32, cpu));
+            }
             let identity = ProcIdentity::from_proc(p);
-            let changed = self.known.get(&p.pid) != Some(&identity);
+            // A process joins its service just after it is forked, so the
+            // first sighting may not have one yet.
+            let changed = self.known.get(&p.pid) != Some(&identity)
+                || self.services_of.get(&p.pid) != p.service.as_ref();
             if changed {
+                match &p.service {
+                    Some(s) => self.services_of.insert(p.pid, s.clone()),
+                    None => self.services_of.remove(&p.pid),
+                };
+                extra.new_proc_services.push(p.service.clone());
                 self.known.insert(p.pid, identity.clone());
                 new_procs.push(identity);
             }
@@ -294,7 +350,7 @@ impl IdentityTracker {
             Some(snap.services.clone())
         };
 
-        EncodedTick {
+        let tick = EncodedTick {
             t: snap.t,
             host: snap.host.clone(),
             cpu: snap.cpu.clone(),
@@ -309,7 +365,8 @@ impl IdentityTracker {
             services,
             new_procs,
             proc_volatile,
-        }
+        };
+        (tick, extra)
     }
 
     /// Rebuild a `Snapshot` from a decoded tick, or `None` if it
@@ -322,14 +379,36 @@ impl IdentityTracker {
     /// is copied: a row's identity strings and a reused services list
     /// cost a few bytes on disk and their full size again in every tick
     /// that refers to them.
-    fn decode(&mut self, tick: EncodedTick, budget: &mut Budget) -> Result<Snapshot, Stop> {
+    fn decode(
+        &mut self,
+        mut tick: EncodedTick,
+        extra: TickExtra,
+        budget: &mut Budget,
+    ) -> Result<Snapshot, Stop> {
         check_tick(&tick)?;
+        check_extra(&extra)?;
+        tick.mem.shmem_bytes = extra.shmem_bytes;
+        tick.disk_io.busy_pct = extra.disk_busy_pct;
+        tick.power.system_power_is_total = extra.system_power_is_total;
+        for (g, (used, total)) in tick.gpus.iter_mut().zip(extra.gpu_shared) {
+            g.shared_used_bytes = used;
+            g.shared_total_bytes = total;
+        }
+        let mut services_of_new = extra.new_proc_services.into_iter();
         budget.charge(tick_bytes(&tick))?;
         for mut identity in tick.new_procs {
             budget
                 .charge(mem::size_of::<ProcIdentity>() as u64 + identity_text_bytes(&identity))?;
             // A start time the views can't format is shown as unknown.
             identity.start_time = identity.start_time.filter(|t| time_in_range(*t));
+            match services_of_new.next().flatten() {
+                Some(s) => {
+                    // Kept whether or not a row ever refers to it.
+                    budget.charge((mem::size_of::<String>() + s.len()) as u64)?;
+                    self.services_of.insert(identity.pid, s)
+                }
+                None => self.services_of.remove(&identity.pid),
+            };
             self.known.insert(identity.pid, identity);
         }
         let services = match tick.services {
@@ -350,7 +429,18 @@ impl IdentityTracker {
         for volatile in tick.proc_volatile {
             let identity = self.known.get(&volatile.pid).ok_or(Stop::Tail)?;
             budget.charge(identity_text_bytes(identity))?;
-            procs.push(volatile.into_proc(identity));
+            let service = self.services_of.get(&volatile.pid);
+            budget.charge(service.map_or(0, String::len) as u64)?;
+            let service = service.cloned();
+            procs.push(ProcTick {
+                service,
+                ..volatile.into_proc(identity)
+            });
+        }
+        for (i, cpu) in extra.ended_children {
+            if let Some(p) = procs.get_mut(i as usize) {
+                p.ended_children_cpu_pct = Some(cpu);
+            }
         }
         Ok(Snapshot {
             t: tick.t,
@@ -360,7 +450,7 @@ impl IdentityTracker {
             disks: tick.disks,
             disk_io: tick.disk_io,
             net: tick.net,
-            procs,
+            procs: procs.into(),
             gpus: tick.gpus,
             power: tick.power,
             services,
@@ -462,9 +552,8 @@ impl Recorder {
     /// [`BLOCK_TICKS`] have accumulated. Errors here are non-fatal —
     /// caller decides whether to surface them or just stop recording.
     pub fn push(&mut self, snap: &Snapshot) -> Result<()> {
-        let tick = self.tracker.encode(snap);
-        let bytes =
-            postcard::to_allocvec(&tick).map_err(|e| anyhow!("postcard encode failed: {}", e))?;
+        let bytes = postcard::to_allocvec(&self.tracker.encode(snap))
+            .map_err(|e| anyhow!("postcard encode failed: {}", e))?;
         let len = u32::try_from(bytes.len())
             .map_err(|_| anyhow!("encoded tick too large for u32 length prefix"))?;
         self.pending.extend_from_slice(&len.to_le_bytes());
@@ -688,6 +777,28 @@ fn time_in_range(t: SystemTime) -> bool {
         .is_ok_and(|d| d.as_secs() <= MAX_TIME_SECS)
 }
 
+fn check_lengths(lists: &[(&str, usize, usize)]) -> Result<(), Stop> {
+    for (what, len, limit) in lists {
+        if len > limit {
+            return Err(over(
+                &format!("number of {what} in one tick"),
+                *len as u64,
+                *limit as u64,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The same for the lists that follow the tick.
+fn check_extra(extra: &TickExtra) -> Result<(), Stop> {
+    check_lengths(&[
+        ("GPU memory figures", extra.gpu_shared.len(), MAX_GPUS),
+        ("ended processes", extra.ended_children.len(), MAX_PROCS),
+        ("process services", extra.new_proc_services.len(), MAX_PROCS),
+    ])
+}
+
 /// List lengths and the timestamp, checked before the tick is expanded.
 fn check_tick(tick: &EncodedTick) -> Result<(), Stop> {
     let lists = [
@@ -705,15 +816,7 @@ fn check_tick(tick: &EncodedTick) -> Result<(), Stop> {
         ("thermal zones", tick.power.thermal_zones.len(), MAX_SENSORS),
         ("fans", tick.power.fans.len(), MAX_SENSORS),
     ];
-    for (what, len, limit) in lists {
-        if len > limit {
-            return Err(over(
-                &format!("number of {what} in one tick"),
-                len as u64,
-                limit as u64,
-            ));
-        }
-    }
+    check_lengths(&lists)?;
     if !time_in_range(tick.t) {
         return Err(Stop::Limit(
             "a tick's timestamp is outside the supported range (1970 to 9999)".into(),
@@ -771,6 +874,7 @@ fn make_finite(snap: &mut Snapshot) {
     }
     finite64(&mut snap.disk_io.read_rate);
     finite64(&mut snap.disk_io.write_rate);
+    finite_opt32(&mut snap.disk_io.busy_pct);
     for i in &mut snap.net {
         finite64(&mut i.rx_rate);
         finite64(&mut i.tx_rate);
@@ -783,6 +887,7 @@ fn make_finite(snap: &mut Snapshot) {
         finite_opt64(&mut p.net_tx_rate);
         finite_opt32(&mut p.gpu_pct);
         finite_opt32(&mut p.power_w);
+        finite_opt32(&mut p.ended_children_cpu_pct);
     }
     for g in &mut snap.gpus {
         finite_opt32(&mut g.util_pct);
@@ -854,6 +959,8 @@ pub struct RecordingReader {
     reader: BufReader<File>,
     tracker: IdentityTracker,
     pending: VecDeque<Snapshot>,
+    /// The list of the last tick, for the next to share records with.
+    last_procs: crate::collect::ProcList,
     done: bool,
     limits: Limits,
     budget: Budget,
@@ -870,6 +977,7 @@ impl RecordingReader {
             reader,
             tracker: IdentityTracker::default(),
             pending: VecDeque::new(),
+            last_procs: Default::default(),
             done: false,
             limits: Limits::DEFAULT,
             budget: Budget::new(&Limits::DEFAULT),
@@ -955,19 +1063,27 @@ impl RecordingReader {
             let end = body.checked_add(len).ok_or(Stop::Tail)?;
             let record = decompressed.get(body..end).ok_or(Stop::Tail)?;
             pos = end;
-            let tick = postcard::from_bytes::<EncodedTick>(record).map_err(|_| Stop::Tail)?;
+            let (tick, rest) =
+                postcard::take_from_bytes::<EncodedTick>(record).map_err(|_| Stop::Tail)?;
+            let extra = if rest.is_empty() {
+                TickExtra::default()
+            } else {
+                postcard::from_bytes(rest).map_err(|_| Stop::Tail)?
+            };
             if self.ticks >= self.limits.ticks {
                 return Err(Stop::Limit(format!(
                     "more than {} ticks in one recording",
                     self.limits.ticks
                 )));
             }
-            let mut s = self.tracker.decode(tick, &mut self.budget)?;
+            let mut s = self.tracker.decode(tick, extra, &mut self.budget)?;
             // Scrub on read, not just on capture: a recording can be
             // handed over by someone else, and may predate the scrubbing
             // in `Collector::sample` (issue #21).
             crate::collect::sanitize::scrub_snapshot(&mut s);
             make_finite(&mut s);
+            s.procs.share_with(&self.last_procs);
+            self.last_procs = s.procs.clone();
             self.ticks += 1;
             self.pending.push_back(s);
         }
@@ -1505,10 +1621,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("procs.swr");
         let mut s1 = snap_at(1);
-        s1.procs = vec![proc(100, "chrome", 40.0), proc(200, "sshd", 0.1)];
+        s1.procs = vec![proc(100, "chrome", 40.0), proc(200, "sshd", 0.1)].into();
         let mut s2 = snap_at(2);
         // Same pids, changed volatile data, identity unchanged.
-        s2.procs = vec![proc(100, "chrome", 55.0), proc(200, "sshd", 0.2)];
+        s2.procs = vec![proc(100, "chrome", 55.0), proc(200, "sshd", 0.2)].into();
         {
             let mut rec = Recorder::create(path.clone()).unwrap();
             rec.push(&s1).unwrap();
@@ -1537,7 +1653,8 @@ mod tests {
             name: "old-proc".into(),
             start_time: Some(SystemTime::UNIX_EPOCH),
             ..Default::default()
-        }];
+        }]
+        .into();
         let mut s2 = snap_at(2);
         // Same pid, different process: different name and start_time.
         s2.procs = vec![ProcTick {
@@ -1545,7 +1662,8 @@ mod tests {
             name: "new-proc".into(),
             start_time: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2)),
             ..Default::default()
-        }];
+        }]
+        .into();
         {
             let mut rec = Recorder::create(path.clone()).unwrap();
             rec.push(&s1).unwrap();
@@ -1595,7 +1713,7 @@ mod tests {
             let mut rec = Recorder::create(path.clone()).unwrap();
             for i in 0..n {
                 let mut s = snap_at(i as u64);
-                s.procs = vec![proc(1000 + (i % 3) as u32, "worker", i as f32 % 100.0)];
+                s.procs = vec![proc(1000 + (i % 3) as u32, "worker", i as f32 % 100.0)].into();
                 rec.push(&s).unwrap();
             }
         }
@@ -1606,6 +1724,43 @@ mod tests {
             back[n - 1].t,
             SystemTime::UNIX_EPOCH + Duration::from_secs((n - 1) as u64)
         );
+    }
+
+    #[test]
+    fn replay_knows_that_no_children_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ended.swr");
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            for (t, ended) in [(1, None), (2, Some(0.0))] {
+                let mut s = snap_at(t);
+                let mut p = proc(1, "a", 1.0);
+                p.ended_children_cpu_pct = ended;
+                s.procs = vec![p].into();
+                rec.push(&s).unwrap();
+            }
+        }
+        let back = read(&path).unwrap();
+        assert_eq!(back[0].procs[0].ended_children_cpu_pct, None);
+        assert_eq!(back[1].procs[0].ended_children_cpu_pct, Some(0.0));
+    }
+
+    #[test]
+    fn replay_shares_the_records_that_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share.swr");
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            for (t, cpu) in [(1, 1.0), (2, 2.0)] {
+                let mut s = snap_at(t);
+                s.procs = vec![proc(1, "idle", 0.0), proc(2, "busy", cpu)].into();
+                rec.push(&s).unwrap();
+            }
+        }
+        let back = read(&path).unwrap();
+        assert!(back[1].procs.shares(0, &back[0].procs, 0));
+        assert!(!back[1].procs.shares(1, &back[0].procs, 1));
+        assert_eq!(back[1].procs[1].cpu_pct, 2.0);
     }
 
     #[test]
@@ -1788,7 +1943,7 @@ mod tests {
         let mut long = proc(7, "long", 1.0);
         long.cmd = format!("/usr/bin/long {}", "é".repeat(1 << 20));
         let mut snap = snap_at(1);
-        snap.procs = vec![long.clone(), proc(8, "short", 2.0)];
+        snap.procs = vec![long.clone(), proc(8, "short", 2.0)].into();
         {
             let mut rec = Recorder::create(path.clone()).unwrap();
             rec.push(&snap).unwrap();
@@ -2193,6 +2348,92 @@ mod tests {
         assert!(read(&legacy).unwrap().is_empty());
     }
 
+    // ── Measurements appended after v3 ───────────────────────────────
+
+    fn with_extras() -> Snapshot {
+        let mut s = snap_at(1);
+        s.mem.shmem_bytes = Some(23 << 30);
+        s.disk_io.busy_pct = Some(12.5);
+        s.power.system_power_is_total = true;
+        s.gpus = vec![crate::collect::GpuTick {
+            name: "igpu".into(),
+            shared_used_bytes: Some(1),
+            shared_total_bytes: Some(2),
+            ..Default::default()
+        }];
+        let mut sshd = proc(1, "sshd", 0.0);
+        sshd.service = Some("sshd.service".into());
+        let mut cargo = proc(2, "cargo", 3.0);
+        cargo.ended_children_cpu_pct = Some(1450.0);
+        s.procs = vec![sshd, cargo].into();
+        s
+    }
+
+    #[test]
+    fn appended_measurements_survive_a_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.swr");
+        {
+            let mut rec = Recorder::create(path.clone()).unwrap();
+            rec.push(&with_extras()).unwrap();
+            // The second sighting carries no identity, and keeps the service.
+            rec.push(&Snapshot {
+                t: snap_at(2).t,
+                ..with_extras()
+            })
+            .unwrap();
+        }
+        let got = read(&path).unwrap();
+        assert_eq!(got.len(), 2);
+        for s in &got {
+            assert_eq!(s.mem.shmem_bytes, Some(23 << 30));
+            assert_eq!(s.disk_io.busy_pct, Some(12.5));
+            assert!(s.power.system_power_is_total);
+            assert_eq!(s.gpus[0].shared_total_bytes, Some(2));
+            assert_eq!(s.procs[0].service.as_deref(), Some("sshd.service"));
+            assert_eq!(s.procs[1].service, None);
+            assert_eq!(s.procs[1].ended_children_cpu_pct, Some(1450.0));
+        }
+    }
+
+    /// Both ways: an older reader stops at the end of the tick it knows, and
+    /// a record from an older writer has nothing behind it.
+    #[test]
+    fn appended_measurements_do_not_break_the_v3_record() {
+        let (tick, extra) = IdentityTracker::default().encode(&with_extras());
+        let mut bytes = postcard::to_allocvec(&tick).unwrap();
+        bytes.extend(postcard::to_allocvec(&extra).unwrap());
+        let old: EncodedTick = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(old.proc_volatile.len(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.swr");
+        write_ticks(&path, &[tick]);
+        let got = read(&path).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].procs[1].name, "cargo");
+        assert_eq!(got[0].mem.shmem_bytes, None);
+    }
+
+    /// The lists refer to processes by position, and a file can say anything.
+    #[test]
+    fn appended_lists_that_do_not_fit_the_tick_are_ignored() {
+        let (tick, mut extra) = IdentityTracker::default().encode(&with_extras());
+        extra.ended_children = vec![(u32::MAX, 1.0), (9, 1.0)];
+        extra.gpu_shared = vec![(Some(1), Some(1)); 50];
+        extra.new_proc_services = vec![Some("a".into()); 50];
+        let mut bytes = postcard::to_allocvec(&tick).unwrap();
+        bytes.extend(postcard::to_allocvec(&extra).unwrap());
+        let mut block = (bytes.len() as u32).to_le_bytes().to_vec();
+        block.extend(bytes);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("odd.swr");
+        write_blocks(&path, &[block]);
+        if let Ok(got) = read(&path) {
+            assert!(got.iter().all(|s| s.procs.len() == 2));
+        }
+    }
+
     // ── Reader limits ────────────────────────────────────────────────
 
     const NO_LIMITS: Limits = Limits {
@@ -2205,7 +2446,7 @@ mod tests {
     };
 
     fn tick_at(secs: u64) -> EncodedTick {
-        IdentityTracker::default().encode(&snap_at(secs))
+        IdentityTracker::default().encode(&snap_at(secs)).0
     }
 
     /// Length-prefixed postcard records: one block's decompressed bytes.
@@ -2240,6 +2481,44 @@ mod tests {
         let snaps = reader.by_ref().collect();
         reader.finish()?;
         Ok(snaps)
+    }
+
+    /// Services belong to processes that no row mentions, so they never reach
+    /// a snapshot and are held all the same.
+    #[test]
+    fn services_of_unlisted_processes_count_towards_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("services.swr");
+        let mut block = Vec::new();
+        for i in 0..40u32 {
+            let mut tick = tick_at(1);
+            tick.new_procs = vec![ProcIdentity::from_proc(&proc(i, "p", 0.0))];
+            let extra = TickExtra {
+                new_proc_services: vec![Some("s".repeat(1 << 20))],
+                ..Default::default()
+            };
+            let mut bytes = postcard::to_allocvec(&tick).unwrap();
+            bytes.extend(postcard::to_allocvec(&extra).unwrap());
+            block.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            block.extend_from_slice(&bytes);
+        }
+        write_blocks(&path, &[block]);
+        let limits = Limits {
+            block_bytes: 8 << 20,
+            ..NO_LIMITS
+        };
+        assert!(refusal(read_with(&path, limits)).contains("one block"));
+        assert_eq!(read_with(&path, NO_LIMITS).unwrap().len(), 40);
+    }
+
+    #[test]
+    fn overlong_extra_lists_are_refused() {
+        let extra = TickExtra {
+            ended_children: vec![(0, 0.0); MAX_PROCS + 1],
+            ..Default::default()
+        };
+        assert!(check_extra(&extra).is_err());
+        assert!(check_extra(&TickExtra::default()).is_ok());
     }
 
     fn refusal(result: Result<Vec<Snapshot>>) -> String {
@@ -2659,7 +2938,8 @@ mod tests {
             gpu_pct: Some(f32::INFINITY),
             power_w: Some(f32::NAN),
             ..proc(1, "p", 0.0)
-        }];
+        }]
+        .into();
         {
             let mut rec = Recorder::create(path.clone()).unwrap();
             rec.push(&snap).unwrap();

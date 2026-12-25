@@ -20,7 +20,8 @@
 # Usage (from a tape):  export HOME=$(./scripts/demo-dense-env.sh)
 set -euo pipefail
 
-DEMO_HOME="$(mktemp -d -t syswatch-demo-home)"
+# A full template: `mktemp -t` means different things on macOS and Linux.
+DEMO_HOME="$(mktemp -d "${TMPDIR:-/tmp}/syswatch-demo-home.XXXXXX")"
 CFG_DIR="$DEMO_HOME/Library/Application Support/syswatch"
 
 # Linux puts it under ~/.config; create both so the tape is portable.

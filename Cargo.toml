@@ -76,7 +76,7 @@ nvml-wrapper = { version = "0.13", optional = true }
 # power, no sudo). macpow's library has a compile_error gate for non-macOS,
 # so target-gating means it's silently absent everywhere else.
 [target.'cfg(target_os = "macos")'.dependencies]
-macpow = { version = "0.1", default-features = false }
+macpow = { version = "0.3", default-features = false }
 
 # Two uses: macOS-only process/memory/network syscalls in
 # collect/collector.rs and collect/proc_memory.rs (each already gated
